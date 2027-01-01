@@ -1,0 +1,6 @@
+# CI only, on top of docker-compose.yml. On some GitHub runners port 443 is already taken and Caddy cannot start,
+# so Docker picks a free host port instead. Servers keep ports 80 and 443.
+services:
+  caddy:
+    ports: !override
+      - "443"
