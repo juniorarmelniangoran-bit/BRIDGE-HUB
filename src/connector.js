@@ -41,7 +41,7 @@ export async function connectWorkspace({
           resolve(msg);
         } else if (msg.type === 'register_error') {
           ws.off('message', onMsg);
-          const err = new Error(msg.error || 'Enregistrement refusé.');
+          const err = new Error(msg.error || 'Registration refused.');
           err.fatalAuth = true;
           reject(err);
         }
@@ -49,7 +49,7 @@ export async function connectWorkspace({
       ws.on('message', onMsg);
       ws.once('error', reject);
       ws.once('close', (code) => {
-        const err = new Error(`Connexion fermée avant enregistrement (code ${code}).`);
+        const err = new Error(`Connection closed before registration (code ${code}).`);
         if (code === 1008) err.fatalAuth = true;
         reject(err);
       });
@@ -94,7 +94,7 @@ export async function connectWorkspace({
         else if (msg.method === 'write_file') result = writeDirFile(absRoot, msg.params?.path, msg.params?.content);
         else if (msg.method === 'delete_file') result = deleteDirFile(absRoot, msg.params?.path);
         else if (msg.method === 'search_files') result = searchDirFiles(absRoot, msg.params?.query);
-        else throw new Error(`Méthode inconnue: ${msg.method}`);
+        else throw new Error(`Unknown method: ${msg.method}`);
         ws.sendJSON({ type: 'rpc_response', id: msg.id, result });
       } catch (err) {
         ws.sendJSON({ type: 'rpc_response', id: msg.id, error: err.message });

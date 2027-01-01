@@ -21,7 +21,8 @@ const EMPTY_TELEMETRY = {
   keysDelivered: 0,
   keysVerified: 0,
   filesReadCount: 0,
-  handoffCount: 0
+  handoffCount: 0,
+  rateLimitedCount: 0
 };
 
 /** Fills the fields a mission saved by an older version does not have. */
@@ -35,6 +36,7 @@ function upgradeMission(item) {
     checkpoints: [],
     filesReadCount: 0,
     handoffCount: 0,
+    workerUser: null,
     ...item,
     status: LEGACY_STATUS[item.status] || STATUS[item.status] || STATUS.CREATED
   };
@@ -45,6 +47,8 @@ export class PersistentMissionStore {
     this.stateFile = stateFile ? path.resolve(stateFile) : null;
     this.missions = new Map();
     this.receipts = [];
+    // Keys that expired but whose shared folder may still be on disk: key -> expiry time.
+    this.expiredSpaces = new Map();
     this.telemetry = { ...EMPTY_TELEMETRY };
     this.closed = false;
     if (this.stateFile) {
@@ -71,9 +75,9 @@ export class PersistentMissionStore {
     }
     const now = Date.now();
     for (const item of Array.isArray(parsed?.missions) ? parsed.missions : []) {
-      if (item && item.key && item.expiresAt > now) {
-        this.missions.set(item.key, upgradeMission(item));
-      }
+      if (!item || !item.key) continue;
+      if (item.expiresAt > now) this.missions.set(item.key, upgradeMission(item));
+      else this._expire(item);
     }
     if (Array.isArray(parsed?.receipts)) this.receipts = parsed.receipts;
     for (const name of Object.keys(EMPTY_TELEMETRY)) {
@@ -111,11 +115,27 @@ export class PersistentMissionStore {
     const m = this.missions.get(String(key).trim());
     if (!m) return null;
     if (Date.now() > m.expiresAt) {
-      this.missions.delete(m.key);
+      this._expire(m);
       this.save();
       return null;
     }
     return m;
+  }
+
+  _expire(mission) {
+    this.missions.delete(mission.key);
+    if (mission.localDir) this.expiredSpaces.set(mission.key, mission.expiresAt);
+  }
+
+  /**
+   * When the shared folder of a key stopped being reachable: at expiry, or once VERIFIED because sealed keys
+   * refuse every file operation. Returns null for a key in use and undefined for a key this store never had.
+   */
+  retiredAt(key) {
+    const m = this.missions.get(key);
+    if (!m) return this.expiredSpaces.get(key);
+    if (m.status === STATUS.VERIFIED) return m.verifiedAt ?? m.expiresAt;
+    return Date.now() > m.expiresAt ? m.expiresAt : null;
   }
 
   /** Receipts outlive their mission: expiry removes the key, never the proof. */
@@ -132,9 +152,9 @@ export class PersistentMissionStore {
   pruneExpired() {
     const now = Date.now();
     let changed = false;
-    for (const [k, m] of this.missions.entries()) {
+    for (const m of this.missions.values()) {
       if (now > m.expiresAt) {
-        this.missions.delete(k);
+        this._expire(m);
         changed = true;
       }
     }

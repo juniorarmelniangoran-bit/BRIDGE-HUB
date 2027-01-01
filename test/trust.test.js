@@ -10,6 +10,7 @@ const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sibidi-trust-'));
 const workspacesRoot = path.join(tmpRoot, 'workspaces');
 const usersRaw = 'junior:tok_junior,alex:tok_alex';
 const owner = { token: 'tok_junior' };
+const worker = { token: 'tok_alex' };
 
 async function callRaw(url, name, args, { token = '' } = {}) {
   const res = await fetch(`${url}/mcp${token ? `?token=${token}` : ''}`, {
@@ -58,11 +59,11 @@ function verifyIndependently(receipt, publicKeyPem) {
 
 async function deliverMission(url, agentName, { summary = 'Done', reads = 1, handoffs = 0 } = {}) {
   const { key } = await call(url, 'create_key', { mission: 'Private mission', deliverable: 'It works' }, owner);
-  await call(url, 'open_key', { key, agent_name: agentName });
-  await call(url, 'write_file', { key, path: 'out.txt', content: key });
+  await call(url, 'open_key', { key, agent_name: agentName }, worker);
+  await call(url, 'write_file', { key, path: 'out.txt', content: key }, worker);
   for (let i = 0; i < reads; i++) await call(url, 'read_file', { key, path: 'out.txt' });
   for (let i = 0; i < handoffs; i++) await call(url, 'checkpoint_key', { key, progress_summary: `step ${i}` });
-  await call(url, 'deliver', { key, summary, agent_name: agentName });
+  await call(url, 'deliver', { key, summary, agent_name: agentName }, worker);
   return key;
 }
 
@@ -135,9 +136,12 @@ const tests = {
         'deliverable_hash',
         'filesReadCount',
         'handoffCount',
+        'is_self_verified',
+        'issuer_user',
         'key',
         'signature',
-        'verified_at'
+        'verified_at',
+        'worker_user'
       ]);
       assert.equal(receipt.key, key);
       assert.equal(receipt.agent_id, 'claude-code');
@@ -247,6 +251,9 @@ const tests = {
         agent_id: 'nobody',
         trust_score: 0,
         verified_count: 0,
+        third_party_verified_count: 0,
+        self_verified_count: 0,
+        unattributed_verified_count: 0,
         avg_files_read: 0,
         handoff_count: 0,
         public_key_pem: null,
@@ -342,12 +349,15 @@ const tests = {
 };
 
 async function run() {
+  // Node exits with 0 when a pending promise can never settle, so a run that stops early must count as failed.
+  process.exitCode = 1;
   try {
     for (const [name, test] of Object.entries(tests)) {
       await test();
       console.log(`  ok - ${name}`);
     }
     console.log(`✅ Trust: ${Object.keys(tests).length} tests passed`);
+    process.exitCode = 0;
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5 });
   }

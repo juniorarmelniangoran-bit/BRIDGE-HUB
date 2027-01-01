@@ -9,7 +9,7 @@ export function resolveSafePath(rootDir, targetPath = '.') {
   const candidate = path.resolve(realRoot, targetPath || '.');
   const rel = path.relative(realRoot, candidate);
   if (rel.startsWith('..') || path.isAbsolute(rel)) {
-    throw new Error(`Accès refusé hors du projet : ${targetPath}`);
+    throw new Error(`Access denied outside the project: ${targetPath}`);
   }
   // Resolve links on the nearest existing parent, not only on the target: a new file created
   // through a linked folder ("link/new.txt") would otherwise land outside the project.
@@ -22,7 +22,7 @@ export function resolveSafePath(rootDir, targetPath = '.') {
     // Dangling link: its destination cannot be checked, so it counts as outside.
   }
   if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
-    throw new Error(`Accès refusé (lien symbolique hors projet) : ${targetPath}`);
+    throw new Error(`Access denied (link leads outside the project): ${targetPath}`);
   }
   return candidate;
 }
@@ -52,10 +52,10 @@ export function listDirFiles(rootDir, subPath = '.', maxDepth = 3) {
 export function readDirFile(rootDir, filePath) {
   const target = resolveSafePath(rootDir, filePath);
   if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
-    throw new Error(`Fichier introuvable : ${filePath}`);
+    throw new Error(`File not found: ${filePath}`);
   }
   const stat = fs.statSync(target);
-  if (stat.size > MAX_BYTES) throw new Error('Fichier trop volumineux (> 2 Mo).');
+  if (stat.size > MAX_BYTES) throw new Error('File too large (> 2 MB).');
   return {
     path: path.relative(rootDir, target).replace(/\\/g, '/'),
     content: fs.readFileSync(target, 'utf8')
@@ -65,7 +65,7 @@ export function readDirFile(rootDir, filePath) {
 export function writeDirFile(rootDir, filePath, content) {
   const target = resolveSafePath(rootDir, filePath);
   const text = String(content ?? '');
-  if (Buffer.byteLength(text, 'utf8') > MAX_BYTES) throw new Error('Contenu trop volumineux (> 2 Mo).');
+  if (Buffer.byteLength(text, 'utf8') > MAX_BYTES) throw new Error('Content too large (> 2 MB).');
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, text, 'utf8');
   return {
@@ -78,16 +78,16 @@ export function writeDirFile(rootDir, filePath, content) {
 export function deleteDirFile(rootDir, filePath) {
   const target = resolveSafePath(rootDir, filePath);
   const realRoot = fs.realpathSync(path.resolve(rootDir));
-  if (target === realRoot) throw new Error('Impossible de supprimer la racine du projet.');
-  if (!fs.existsSync(target)) throw new Error(`Fichier introuvable : ${filePath}`);
-  if (!fs.statSync(target).isFile()) throw new Error(`Seuls les fichiers peuvent être supprimés : ${filePath}`);
+  if (target === realRoot) throw new Error('The project root cannot be deleted.');
+  if (!fs.existsSync(target)) throw new Error(`File not found: ${filePath}`);
+  if (!fs.statSync(target).isFile()) throw new Error(`Only files can be deleted: ${filePath}`);
   fs.unlinkSync(target);
   return { ok: true, deleted: path.relative(rootDir, target).replace(/\\/g, '/') };
 }
 
 export function searchDirFiles(rootDir, query) {
   const q = String(query || '').trim().toLowerCase();
-  if (!q) throw new Error('Requête de recherche vide.');
+  if (!q) throw new Error('The search query is empty.');
   const matches = [];
   function walk(dir) {
     if (matches.length >= 80) return;

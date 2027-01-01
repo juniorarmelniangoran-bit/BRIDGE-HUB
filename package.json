@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node src/cli.js server",
-    "test": "node test/e2e.test.js && node test/trust.test.js"
+    "test": "node test/e2e.test.js && node test/trust.test.js && node test/hardening.test.js"
   },
   "engines": {
     "node": ">=18.0.0"
