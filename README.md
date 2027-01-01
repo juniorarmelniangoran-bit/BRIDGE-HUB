@@ -226,7 +226,7 @@ Limits, all optional. `0` turns a limit or the quota off, and an invalid value s
 
 Requests count per IP address and, with a user token, per user as well. Over a limit, the server answers `429` with a `Retry-After` header.
 
-Docker Compose passes these variables to the container. On a VPS, add them to the command that runs `vps-bootstrap.sh`, every time: `/etc/sibidi/settings` does not carry them.
+Docker Compose passes these variables to the container. On a VPS, put them in `/etc/sibidi/settings`, one `NAME=value` per line, and run `vps-bootstrap.sh` again.
 
 Settings of the TaskBounty worker, read on the machine where you run it:
 
