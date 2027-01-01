@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 15
     env:
       BRIDGE_USERS: ci:not-a-real-token-ci-only
+      COMPOSE_FILE: docker-compose.yml:.github/docker-compose.ci.yml
     steps:
       - uses: actions/checkout@v6
       - name: Check the deploy scripts
@@ -35,9 +36,13 @@ jobs:
           docker compose up -d --build --wait --wait-timeout 180
       - name: Call Sibidi directly and through Caddy
         run: |
+          address=$(docker compose port caddy 443)
+          caddy=https://localhost:${address##*:}
           curl -fsS http://127.0.0.1:8787/health
-          curl -kfsS --retry 10 --retry-delay 2 --retry-all-errors https://localhost/health
-          curl -kfsS https://localhost/v1/trust/ci
-      - name: Show the logs
+          curl -kfsS --retry 10 --retry-delay 2 --retry-all-errors "$caddy/health"
+          curl -kfsS "$caddy/v1/trust/ci"
+      - name: Show the ports in use and the logs
         if: failure()
-        run: docker compose logs
+        run: |
+          sudo ss -ltnp
+          docker compose logs
