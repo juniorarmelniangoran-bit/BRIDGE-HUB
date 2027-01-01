@@ -182,4 +182,4 @@ Render's free plan has no persistent disk, so mission keys and receipts are lost
 npm test
 ```
 
-License: MIT
+License: [MIT](LICENSE)
