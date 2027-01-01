@@ -1,5 +1,6 @@
 # Settings come from the environment: BRIDGE_USERS or BRIDGE_INVITE_CODE (one is required), SIBIDI_DOMAIN,
-# and optionally SIBIDI_TRUST_PRIVATE_KEY. On Linux, ./data must belong to uid 1000 (the container's node user).
+# and optionally SIBIDI_TRUST_PRIVATE_KEY and the limits below.
+# On Linux, ./data must belong to uid 1000 (the container's node user).
 name: sibidi
 
 x-logging: &logging
@@ -18,6 +19,15 @@ services:
       BRIDGE_USERS: ${BRIDGE_USERS:-}
       BRIDGE_INVITE_CODE: ${BRIDGE_INVITE_CODE:-}
       SIBIDI_TRUST_PRIVATE_KEY: ${SIBIDI_TRUST_PRIVATE_KEY:-}
+      # Limits and quotas, all optional. Empty means the default listed in README.md.
+      SIBIDI_RATE_LIMIT_MCP: ${SIBIDI_RATE_LIMIT_MCP:-}
+      SIBIDI_RATE_LIMIT_TRUST: ${SIBIDI_RATE_LIMIT_TRUST:-}
+      SIBIDI_RATE_LIMIT_VERIFY: ${SIBIDI_RATE_LIMIT_VERIFY:-}
+      SIBIDI_RATE_LIMIT_WS: ${SIBIDI_RATE_LIMIT_WS:-}
+      SIBIDI_RATE_LIMIT_WINDOW_SECONDS: ${SIBIDI_RATE_LIMIT_WINDOW_SECONDS:-}
+      SIBIDI_TRUSTED_PROXIES: ${SIBIDI_TRUSTED_PROXIES:-}
+      SIBIDI_MAX_WORKSPACE_MB: ${SIBIDI_MAX_WORKSPACE_MB:-}
+      SIBIDI_WORKSPACE_GRACE_MINUTES: ${SIBIDI_WORKSPACE_GRACE_MINUTES:-}
     volumes:
       # state.json, trust-keypair.json and shared workspaces. Back this folder up.
       - ./data:/app/data

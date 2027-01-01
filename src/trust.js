@@ -67,7 +67,7 @@ function isUser(name) {
  * Exactly the known fields, with or without the three identity fields, all flat. The signature already covers any extra field; checking the
  * shape first keeps hostile input (thousands of nested arrays) away from the recursive canonicalJson.
  */
-function isWellFormedReceipt(r) {
+export function isWellFormedReceipt(r) {
   if (!r || typeof r !== 'object' || Array.isArray(r)) return false;
   const keys = Object.keys(r).sort();
   const hasIdentity = keys.length === FULL_RECEIPT_FIELDS.length;
