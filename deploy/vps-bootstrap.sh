@@ -85,6 +85,7 @@ check_authentication() {
   fi
   if [[ -n $users ]]; then
     local -a entries
+    local seen=" "
     IFS=',' read -r -a entries <<<"$users"
     for entry in "${entries[@]}"; do
       # The value is not printed: it may contain a token.
@@ -93,6 +94,8 @@ check_authentication() {
       token=${entry#*:}
       ((${#token} >= MIN_SECRET_LENGTH)) ||
         die "The token of \"${entry%%:*}\" is shorter than $MIN_SECRET_LENGTH characters. $hint"
+      [[ $seen != *" $token "* ]] || die "\"${entry%%:*}\" has the same token as another user. $hint"
+      seen+="$token "
     done
   elif ((${#code} < MIN_SECRET_LENGTH)); then
     die "BRIDGE_INVITE_CODE is shorter than $MIN_SECRET_LENGTH characters. $hint"

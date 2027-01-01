@@ -5,23 +5,82 @@ import { startBridgeServer, toEnglishError } from './server.js';
 import { connectWorkspace } from './connector.js';
 import { SAMPLE_BOUNTIES, triageBounties } from './workers/taskbounty.js';
 
+// AGENTBRIDGE_URL and BRIDGE_TOKEN are the names used before version 2.2.
 const DEFAULT_HUB_URL = process.env.SIBIDI_URL || process.env.AGENTBRIDGE_URL || 'http://localhost:8787';
+const DEFAULT_TOKEN = process.env.SIBIDI_TOKEN || process.env.BRIDGE_TOKEN || process.env.BRIDGE_INVITE_CODE || '';
+
+const USAGE = `Sibidi by Coris Labs - universal MCP mission-key gateway
+
+Usage:
+  sibidi server [--port 8787] [--users "me:tok1,friend:tok2"] [--invite code] [--state-file data/state.json]
+  sibidi connect <folder> --hub <URL> [--name my-project] [--token <tok>] [--no-reconnect]
+  sibidi mcp-stdio --hub <URL> [--token <tok>]
+  sibidi worker taskbounty --dry-run [--file bounty.json] [--model-hint <model>]`;
+
+/** What each command accepts. Anything else is an error: ignoring a typo like "--user" would start an open server. */
+const COMMANDS = {
+  server: { options: ['port', 'users', 'invite', 'state-file'], maxArgs: 0 },
+  connect: { options: ['hub', 'name', 'token', 'invite', 'no-reconnect'], maxArgs: 1 },
+  'mcp-stdio': { options: ['hub', 'token', 'invite'], maxArgs: 0 },
+  'worker taskbounty': { options: ['dry-run', 'file', 'model-hint'], maxArgs: 0 }
+};
+/** Options without a value. All others need one, as "--name value" or "--name=value". */
+const SWITCHES = new Set(['dry-run', 'no-reconnect', 'help']);
 
 function parseArgs(argv) {
   const pos = [];
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i].startsWith('--')) {
-      const k = argv[i].slice(2);
-      const next = argv[i + 1];
-      if (!next || next.startsWith('--')) flags[k] = true;
-      else {
-        flags[k] = next;
-        i++;
-      }
-    } else pos.push(argv[i]);
+    const option = argv[i].match(/^--([^=]+)(?:=([^]*))?$/);
+    if (!option) {
+      pos.push(argv[i]);
+      continue;
+    }
+    const [, name, inline] = option;
+    if (SWITCHES.has(name)) {
+      if (inline !== undefined) throw new Error(`--${name} takes no value.`);
+      flags[name] = true;
+    } else {
+      const value = inline ?? (argv[i + 1]?.startsWith('--') ? '' : argv[++i]);
+      if (!value) throw new Error(`--${name} needs a value.`);
+      flags[name] = value;
+    }
   }
   return { pos, flags };
+}
+
+/** Splits the words into a known command and its arguments, and refuses whatever that command does not accept. */
+function readCommand(argv) {
+  const { pos, flags } = parseArgs(argv);
+  if (flags.help || ['help', '-h'].includes(pos[0])) return { command: 'help' };
+  const command = pos[0] === 'worker' ? pos.slice(0, 2).join(' ') : (pos[0] ?? 'server');
+  if (!Object.hasOwn(COMMANDS, command)) {
+    const workers = Object.keys(COMMANDS).filter((name) => name.startsWith('worker ')).map((name) => name.slice(7));
+    throw new Error(
+      pos[0] === 'worker' ? `Unknown worker. Available: ${workers.join(', ')}.` : `Unknown command: ${command}. Try "sibidi help".`
+    );
+  }
+  const { options, maxArgs } = COMMANDS[command];
+  const unknown = Object.keys(flags).find((name) => !options.includes(name));
+  if (unknown) throw new Error(`Unknown option for "sibidi ${command}": --${unknown}. Try "sibidi help".`);
+  const args = pos.slice(command.split(' ').length);
+  if (args.length > maxArgs) {
+    const hint = flags['dry-run'] ? ' --dry-run takes no value: this command never submits anything.' : '';
+    throw new Error(`Unexpected argument: ${args[maxArgs]}.${hint}`);
+  }
+  return { command, args, flags };
+}
+
+/** "fetch failed", or the empty message of a refused localhost connection, say nothing: report the underlying error. */
+function describeError(err) {
+  const cause = err.cause ?? err;
+  return toEnglishError(cause.message || cause.errors?.[0]?.message || cause.code || 'unknown error');
+}
+
+function readPort(value) {
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error('The port must be a number from 0 to 65535.');
+  return port;
 }
 
 /** Accepts one bounty, a list of bounties, or a saved answer of TaskBounty's API ({ "data": [...] }). */
@@ -38,27 +97,37 @@ function readBounties(file) {
 }
 
 async function main() {
-  const { pos, flags } = parseArgs(process.argv.slice(2));
-  const cmd = pos[0] || 'server';
+  const { command, args, flags } = readCommand(process.argv.slice(2));
 
-  if (cmd === 'server') {
-    const port = Number(flags.port || process.env.PORT || 8787);
+  if (command === 'help') return console.log(USAGE);
+
+  if (command === 'server') {
+    const port = readPort(flags.port || process.env.PORT || 8787);
     const inviteCode = flags.invite || process.env.BRIDGE_INVITE_CODE || '';
     const usersRaw = flags.users || process.env.BRIDGE_USERS || '';
     const stateFile = flags['state-file'] || process.env.STATE_FILE || 'data/state.json';
     const srv = await startBridgeServer({ port, inviteCode, usersRaw, stateFile });
     const mode = { users: 'multi-user (BRIDGE_USERS)', invite: 'invite code', open: 'open' }[srv.authMode];
     console.log(`[Sibidi] Listening on http://localhost:${srv.port}/mcp (mode: ${mode}, state: ${stateFile})`);
-    if (srv.authMode === 'open') {
-      console.log('[Sibidi] Open mode has no authentication. Set BRIDGE_USERS or --invite before exposing this server.');
+    if (srv.localOnly) {
+      console.log('[Sibidi] Open mode has no authentication, so only this machine can connect. Set BRIDGE_USERS or --invite to share it.');
+    } else if (srv.authMode === 'open') {
+      console.log('[Sibidi] Open mode has no authentication: anyone who can reach this server can use the connected folders.');
+    }
+    // Explicit, because the first process of a container ignores these signals by default.
+    for (const signal of ['SIGINT', 'SIGTERM']) {
+      process.once(signal, () => {
+        setTimeout(() => process.exit(0), 5_000).unref();
+        srv.close().finally(() => process.exit(0));
+      });
     }
     return;
   }
 
-  if (cmd === 'connect') {
-    const dir = pos[1] || '.';
+  if (command === 'connect') {
+    const dir = args[0] || '.';
     const hubUrl = flags.hub || DEFAULT_HUB_URL;
-    const token = flags.token || flags.invite || process.env.BRIDGE_TOKEN || process.env.BRIDGE_INVITE_CODE || '';
+    const token = flags.token || flags.invite || DEFAULT_TOKEN;
     const conn = await connectWorkspace({
       hubUrl,
       dir,
@@ -73,6 +142,9 @@ async function main() {
         } else if (state === 'auth_failed') {
           console.error('[Sibidi] Authentication refused (check --token or --invite).');
           process.exit(1);
+        } else if (state === 'replaced') {
+          console.error(`[Sibidi] Stopped: another connection now shares a folder named "${info.name}". Use --name to tell them apart.`);
+          process.exit(1);
         }
       }
     });
@@ -83,9 +155,9 @@ async function main() {
     return;
   }
 
-  if (cmd === 'mcp-stdio') {
+  if (command === 'mcp-stdio') {
     const hubUrl = (flags.hub || DEFAULT_HUB_URL).replace(/\/$/, '');
-    const token = flags.token || flags.invite || process.env.BRIDGE_TOKEN || '';
+    const token = flags.token || flags.invite || DEFAULT_TOKEN;
     const endpoint = token ? `${hubUrl}/mcp?token=${encodeURIComponent(token)}` : `${hubUrl}/mcp`;
     const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
     rl.on('line', async (line) => {
@@ -108,24 +180,17 @@ async function main() {
         if (!res.ok) throw new Error(`Sibidi server returned HTTP ${res.status}: ${text.slice(0, 300)}`);
         if (text.trim()) process.stdout.write(text.trim() + '\n');
       } catch (err) {
-        if (payload?.id !== undefined) {
-          process.stdout.write(
-            JSON.stringify({ jsonrpc: '2.0', id: payload.id, error: { code: -32000, message: err.message } }) + '\n'
-          );
+        for (const request of [payload].flat()) {
+          if (request?.id === undefined) continue;
+          const error = { code: -32000, message: describeError(err) };
+          process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, error })}\n`);
         }
       }
     });
     return;
   }
 
-  if (cmd === 'worker' && pos[1] === 'taskbounty') {
-    // parseArgs gives a flag the word that follows it, so "--dry-run false" lands here instead of being ignored.
-    if (![undefined, true].includes(flags['dry-run'])) {
-      throw new Error('--dry-run takes no value: this command never submits anything to TaskBounty.');
-    }
-    for (const name of ['file', 'model-hint']) {
-      if (flags[name] === true) throw new Error(`--${name} needs a value.`);
-    }
+  if (command === 'worker taskbounty') {
     const results = triageBounties(flags.file ? readBounties(flags.file) : SAMPLE_BOUNTIES, {
       modelHint: flags['model-hint']
     });
@@ -139,21 +204,10 @@ async function main() {
       results
     };
     console.log(JSON.stringify(report, null, 2));
-    return;
   }
-  if (cmd === 'worker') throw new Error('Unknown worker. Available: taskbounty.');
-
-  console.log(
-    'Sibidi by Coris Labs - universal MCP mission-key gateway\n\n' +
-      'Usage:\n' +
-      '  sibidi server [--port 8787] [--users "me:tok1,friend:tok2"] [--invite code] [--state-file data/state.json]\n' +
-      '  sibidi connect <folder> --hub <URL> [--name my-project] [--token <tok>]\n' +
-      '  sibidi mcp-stdio --hub <URL> [--token <tok>]\n' +
-      '  sibidi worker taskbounty --dry-run [--file bounty.json] [--model-hint <model>]'
-  );
 }
 
 main().catch((e) => {
-  console.error('[Sibidi] Error:', toEnglishError(e.message));
+  console.error('[Sibidi] Error:', describeError(e));
   process.exit(1);
 });

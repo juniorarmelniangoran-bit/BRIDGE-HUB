@@ -1,5 +1,6 @@
+import fs from 'node:fs';
 import path from 'node:path';
-import { connectWebSocket } from './ws.js';
+import { WS_REPLACED, connectWebSocket } from './ws.js';
 import { listDirFiles, readDirFile, writeDirFile, deleteDirFile, searchDirFiles } from './fs-ops.js';
 
 export async function connectWorkspace({
@@ -11,9 +12,11 @@ export async function connectWorkspace({
   autoReconnect = true,
   initialRetryMs = 2000,
   maxRetryMs = 30000,
+  registerTimeoutMs = 15_000,
   onStatus = () => {}
 }) {
   const absRoot = path.resolve(dir);
+  if (!fs.statSync(absRoot, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`Folder not found: ${dir}`);
   const wsName = name || path.basename(absRoot);
   const parsed = new URL(hubUrl);
   const proto = parsed.protocol === 'https:' || parsed.protocol === 'wss:' ? 'wss:' : 'ws:';
@@ -26,9 +29,18 @@ export async function connectWorkspace({
 
   async function dialOnce() {
     const ws = await connectWebSocket(wsUrl);
+    if (stopped) {
+      ws.socket.destroy();
+      throw new Error('The connector was closed.');
+    }
     currentWs = ws;
 
+    let registerTimer = null;
     const regInfo = await new Promise((resolve, reject) => {
+      registerTimer = setTimeout(() => {
+        reject(new Error('The server did not confirm the connection in time.'));
+        ws.socket.destroy();
+      }, registerTimeoutMs);
       const onMsg = (raw) => {
         let msg;
         try {
@@ -58,7 +70,7 @@ export async function connectWorkspace({
         name: wsName,
         token: token || inviteCode || ''
       });
-    });
+    }).finally(() => clearTimeout(registerTimer));
 
     retryDelay = initialRetryMs;
     onStatus('connected', regInfo);
@@ -108,6 +120,12 @@ export async function connectWorkspace({
       if (code === 1008) {
         onStatus('auth_failed', { code });
         stopped = true;
+        return;
+      }
+      if (code === WS_REPLACED) {
+        // Reconnecting would only push the other one out in turn, and calls would alternate between two folders.
+        stopped = true;
+        onStatus('replaced', { name: wsName });
         return;
       }
       if (autoReconnect) {

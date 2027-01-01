@@ -400,6 +400,12 @@ const tests = {
       assert.equal((await post([])).status, 400);
       assert.equal((await post(Array.from({ length: 101 }, (_, i) => ping(i)))).status, 400);
       assert.equal((await (await post([null, 5])).json()).every((r) => r.error.code === -32600), true);
+
+      // The MCP specification asks for 405 here. Official clients reconnect every second after any other answer.
+      for (const target of ['/mcp', '/']) {
+        const stream = await fetch(`${url}${target}`, { headers: { Accept: 'text/event-stream' } });
+        assert.deepEqual([stream.status, stream.headers.get('allow')], [405, 'POST, DELETE']);
+      }
     } finally {
       await srv.close();
     }
@@ -541,24 +547,24 @@ const tests = {
     assert.equal(pkg.dependencies, undefined);
     assert.doesNotMatch(JSON.stringify(MCP_TOOLS), /[àâçéèêëîïôùûü]|AgentBridge|ivoire|paywall|premium|paid/i);
 
-    // Every French message fs-ops, connector and ws can raise must have a translation.
+    // Whatever fs-ops, connector and ws can raise must be in English.
     const french = /[àâçéèêîôùû]|invalide|inconnue/;
     let checkedMessages = 0;
     for (const file of ['fs-ops.js', 'connector.js', 'ws.js']) {
       const source = fs.readFileSync(path.join(projectRoot, 'src', file), 'utf8');
       for (const [, , message] of source.matchAll(/new Error\((?:msg\.error \|\| )?(['`])(.*?)\1/g)) {
-        assert.doesNotMatch(toEnglishError(message), french, `untranslated error in ${file}: ${message}`);
+        assert.doesNotMatch(toEnglishError(message), french, `error not in English in ${file}: ${message}`);
         checkedMessages += 1;
       }
     }
-    assert.ok(checkedMessages >= 12, `expected to find the French messages, found ${checkedMessages}`);
+    assert.ok(checkedMessages >= 12, `expected to find the error messages, found ${checkedMessages}`);
   },
 
   async 'a mistyped BRIDGE_USERS stops the server instead of opening it to everyone'() {
     const dir = path.join(tmpRoot, 'mistyped');
     const options = { port: 0, stateFile: path.join(dir, 'state.json'), workspacesRoot: path.join(dir, 'ws'), publicDir };
     const start = async (extra) => startBridgeServer({ ...options, inviteCode: '', ...extra });
-    for (const bad of ['alice', 'alice:', ':s3cret', 'alice:s3cret,bob', 'alice:s3cret,:', ',', true]) {
+    for (const bad of ['alice', 'alice:', ':s3cret', 'alice:s3cret,bob', 'alice:s3cret,:', ',', 'alice:s3cret,bob:s3cret', true]) {
       for (const inviteCode of ['', 'code']) {
         await assert.rejects(start({ usersRaw: bad, inviteCode }), (err) => {
           assert.match(err.message, /BRIDGE_USERS/);
@@ -588,6 +594,80 @@ const tests = {
     assert.equal(code, 1, output);
     assert.match(output, /\[Sibidi\] Error: BRIDGE_USERS/);
     assert.doesNotMatch(output, /s3cret|Listening/);
+  },
+
+  async 'CLI: a mistyped command stops with an explanation instead of starting an open server'() {
+    const missing = path.join(tmpRoot, 'no-such-folder');
+    const cases = [
+      [['server', '--user', 'me:s3cret'], /Unknown option for "sibidi server": --user\./],
+      [['server', '--port'], /--port needs a value/],
+      [['server', '--port', '87870'], /number from 0 to 65535/],
+      [['server', '--invite'], /--invite needs a value/],
+      [['server', '--invite='], /--invite needs a value/],
+      [['server', '--users', '--port', '0'], /--users needs a value/],
+      [['server', '8787'], /Unexpected argument: 8787/],
+      [['serve'], /Unknown command: serve/],
+      [['constructor'], /Unknown command: constructor/],
+      [['connect', missing, '--hub', 'http://localhost:9'], /Folder not found/],
+      [['connect', tmpRoot, '--hub', 'http://localhost:9'], /ECONNREFUSED/],
+      [['connect', tmpRoot, 'extra'], /Unexpected argument: extra/],
+      [['connect', tmpRoot, '--no-reconnect=false'], /--no-reconnect takes no value/],
+      [['mcp-stdio', '--name', 'x'], /Unknown option for "sibidi mcp-stdio": --name/]
+    ];
+    const runOnce = (args) =>
+      new Promise((resolve) => {
+        const child = spawn(process.execPath, [path.join(projectRoot, 'src', 'cli.js'), ...args], {
+          cwd: tmpRoot,
+          env: { ...process.env, PORT: '0', BRIDGE_USERS: '', BRIDGE_INVITE_CODE: '', WORKSPACES_DIR: workspacesRoot }
+        });
+        const timer = setTimeout(() => child.kill(), 20_000);
+        let output = '';
+        child.stdout.on('data', (d) => (output += d));
+        child.stderr.on('data', (d) => (output += d));
+        child.once('close', (code) => {
+          clearTimeout(timer);
+          resolve({ code, output });
+        });
+      });
+    const results = await Promise.all(cases.map(([args]) => runOnce(args)));
+    results.forEach(({ code, output }, i) => {
+      const [args, message] = cases[i];
+      assert.equal(code, 1, `${args.join(' ')}: ${output}`);
+      assert.match(output, message);
+      assert.doesNotMatch(output, /Listening|s3cret/);
+    });
+    for (const args of [['help'], ['--help'], ['-h'], ['server', '--help']]) {
+      const { code, output } = await runOnce(args);
+      assert.equal(code, 0);
+      assert.match(output, /Usage:[^]*sibidi server[^]*sibidi worker/);
+    }
+  },
+
+  async 'an invite code works even when it was saved with spaces around it'() {
+    const dir = path.join(tmpRoot, 'invite-spaces');
+    const srv = await startBridgeServer({
+      port: 0,
+      usersRaw: '',
+      inviteCode: ' the-code ',
+      stateFile: path.join(dir, 'state.json'),
+      workspacesRoot: path.join(dir, 'ws')
+    });
+    try {
+      assert.equal(srv.authMode, 'invite');
+      for (const [code, accepted] of [['the-code', true], ['another', false]]) {
+        const conn = connectWorkspace({
+          hubUrl: `http://localhost:${srv.port}`,
+          dir: workspacesRoot,
+          name: 'p',
+          token: code,
+          autoReconnect: false
+        });
+        if (accepted) (await conn).close();
+        else await assert.rejects(conn, /Invalid token/);
+      }
+    } finally {
+      await srv.close();
+    }
   },
 
   async 'CLI: server and mcp-stdio commands'() {
@@ -620,6 +700,15 @@ const tests = {
       const failure = JSON.parse(stdio.output);
       assert.equal(failure.id, 8);
       assert.match(failure.error.message, /413/);
+
+      // Every request of a batch gets its answer, with the real reason, even when the server cannot be reached.
+      const offline = run(['mcp-stdio', '--hub=http://localhost:59999']);
+      const batch = [{ id: 1, method: 'ping' }, { method: 'notifications/initialized' }, { id: 2, method: 'ping' }];
+      offline.stdin.write(`${JSON.stringify(batch.map((m) => ({ jsonrpc: '2.0', ...m })))}\n`);
+      await waitFor(() => offline.output.trim().split('\n').length === 2, 'both requests must be answered', 10_000);
+      const answers = offline.output.trim().split('\n').map((line) => JSON.parse(line));
+      assert.deepEqual(answers.map((a) => a.id), [1, 2]);
+      assert.match(answers[0].error.message, /ECONNREFUSED/);
     } finally {
       await Promise.all(
         children.map(

@@ -2,13 +2,24 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startBridgeServer } from '../src/server.js';
 import { connectWorkspace } from '../src/connector.js';
+import { connectWebSocket } from '../src/ws.js';
+import { PersistentMissionStore } from '../src/store.js';
+import { deleteDirFile, listDirFiles, readDirFile, searchDirFiles, writeDirFile } from '../src/fs-ops.js';
 import { RateLimiter, clientAddress } from '../src/ratelimit.js';
-import { TrustAuthority, buildTrustProfile, canonicalJson, computeTrustScore } from '../src/trust.js';
+import {
+  TrustAuthority,
+  buildTrustProfile,
+  canonicalJson,
+  computeTrustScore,
+  hashDeliverable,
+  normalizeAgentId
+} from '../src/trust.js';
 
 const projectRoot = fileURLToPath(new URL('..', import.meta.url));
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sibidi-hardening-'));
@@ -540,6 +551,301 @@ const tests = {
     const padded = score(receipts(10, { ...third, filesReadCount: 50 }), receipts(20_000, { ...self, filesReadCount: 0 }));
     assert.ok(padded >= real && padded - real < 100, `${real} -> ${padded}`);
     assert.equal(score(receipts(5, third), receipts(5, self)), score(receipts(5, self), receipts(5, third)), 'order is irrelevant');
+  },
+
+  async 'open mode: only this machine may connect, and never a website'() {
+    const body = JSON.stringify(ping());
+    const send = (port, headers, address = '127.0.0.1') =>
+      new Promise((resolve, reject) => {
+        const req = http.request({ host: address, port, path: '/mcp', method: 'POST', headers }, async (res) => {
+          let text = '';
+          for await (const chunk of res) text += chunk;
+          resolve({ status: res.statusCode, text });
+        });
+        req.on('error', reject);
+        req.end(body);
+      });
+    const lanAddress = Object.values(os.networkInterfaces()).flat().find((a) => a.family === 'IPv4' && !a.internal)?.address;
+
+    const srv = await startServer('open-mode');
+    try {
+      assert.equal((await send(srv.port, {})).status, 200);
+      assert.equal((await send(srv.port, { Origin: 'http://localhost:6274' })).status, 200, 'a tool on this machine');
+      // DNS rebinding: the website's own domain name points to this machine, so Host and Origin agree.
+      const rebinding = { Host: `evil.example:${srv.port}`, Origin: `http://evil.example:${srv.port}` };
+      for (const headers of [rebinding, { Origin: 'https://evil.example' }, { Origin: 'null' }]) {
+        assert.equal((await send(srv.port, headers)).status, 403, JSON.stringify(headers));
+        assert.equal((await upgrade(srv.port, headers)).status, 403, JSON.stringify(headers));
+      }
+      assert.equal(srv.localOnly, true);
+      if (lanAddress) {
+        const refused = await send(srv.port, {}, lanAddress);
+        assert.equal(refused.status, 403, 'another machine');
+        assert.match(refused.text, /BRIDGE_USERS or --invite/);
+      }
+    } finally {
+      await srv.close();
+    }
+
+    const shared = await startServer('open-mode-shared', { host: '0.0.0.0' });
+    const users = await startServer('open-mode-users', { usersRaw });
+    try {
+      assert.equal((await send(shared.port, {}, lanAddress)).status, 200, 'an explicit HOST is a decision to share');
+      assert.equal((await send(shared.port, { Origin: 'https://evil.example' })).status, 403);
+      assert.equal((await send(users.port, { Origin: 'https://client.example' }, lanAddress)).status, 200, 'tokens do the job');
+    } finally {
+      await Promise.all([shared.close(), users.close()]);
+    }
+  },
+
+  async 'receipts: a delivery always includes the file changes sent before it'() {
+    const srv = await startServer('ordering', { usersRaw });
+    const url = urlOf(srv);
+    let folder;
+    try {
+      // In one batch, in order.
+      const { key } = await call(url, 'create_key', { mission: 'Batch', target_files: ['a.txt'] }, alice);
+      await call(url, 'open_key', { key }, bob);
+      const batch = [
+        toolCall('write_file', { key, path: 'a.txt', content: 'x' }, 1),
+        toolCall('deliver', { key, summary: 'Done' }, 2),
+        toolCall('write_file', { key, path: 'late.txt', content: 'x' }, 3)
+      ];
+      const replies = await (await post(url, batch, bob)).json();
+      assert.deepEqual(replies.map((r) => r.id), [1, 2, 3]);
+      assert.deepEqual(JSON.parse(replies[1].result.content[0].text).changedFiles, ['a.txt']);
+      assert.match(replies[2].result.content[0].text, /already DELIVERED/);
+      await call(url, 'check_key', { key, mark_verified: true }, alice);
+      const sealed = await call(url, 'check_key', { key }, alice);
+      assert.equal(sealed.receipt.deliverable_hash, hashDeliverable(sealed));
+
+      // In separate requests, while a slow PC is still writing.
+      folder = await connectWebSocket(`ws://localhost:${srv.port}/ws/host`);
+      const requests = [];
+      folder.on('message', (raw) => requests.push(JSON.parse(raw)));
+      folder.sendJSON({ type: 'register_workspace', name: 'slow', token: 'tok_alice' });
+      await waitFor(() => requests.length === 1, 'the folder must register');
+      const slow = (await call(url, 'create_key', { mission: 'Slow', target_files: ['a.txt'] }, alice)).key;
+      await call(url, 'open_key', { key: slow }, bob);
+      const writing = call(url, 'write_file', { key: slow, path: 'a.txt', content: 'x' }, bob);
+      await waitFor(() => requests.length === 2, 'the write must reach the folder');
+      await callFails(url, 'deliver', { key: slow, summary: 'Done' }, /still in progress/, bob);
+      folder.sendJSON({ type: 'rpc_response', id: requests[1].id, result: { ok: true, path: 'a.txt' } });
+      await writing;
+      assert.deepEqual((await call(url, 'deliver', { key: slow, summary: 'Done' }, bob)).changedFiles, ['a.txt']);
+    } finally {
+      folder?.close();
+      await srv.close();
+    }
+  },
+
+  async 'connections: folders that disconnect, vanish or misbehave leave nothing behind'() {
+    const srv = await startServer('connections', { heartbeatMs: 100 });
+    const url = urlOf(srv);
+    const connected = async () => (await getJson(`${url}/health`)).connectedWorkspaces;
+    const register = async (...names) => {
+      const ws = await connectWebSocket(`ws://localhost:${srv.port}/ws/host`);
+      ws.on('error', () => {});
+      const messages = [];
+      ws.on('message', (raw) => messages.push(JSON.parse(raw)));
+      for (const name of names) ws.sendJSON({ type: 'register_workspace', name });
+      await waitFor(() => messages.length > 0, 'the folder must register');
+      return { ws, messages };
+    };
+    try {
+      // A call in progress fails as soon as the folder is gone, instead of waiting for its 30 s timeout.
+      const first = await register('first', 'second', 'third');
+      assert.equal(await connected(), 1, 'one folder per connection');
+      const { key } = await call(url, 'create_key', { mission: 'Disconnect' });
+      const startedAt = Date.now();
+      const reading = callFails(url, 'read_file', { key, path: 'a.txt' }, /"first" disconnected before answering/);
+      await waitFor(() => first.messages.length === 2, 'the call must reach the folder');
+      first.ws.socket.destroy();
+      await reading;
+      assert.ok(Date.now() - startedAt < 5000, 'the call must fail at once');
+      assert.equal(await connected(), 0);
+
+      // A machine that lost its network sends nothing, not even a disconnection.
+      const healthy = await register('healthy');
+      const vanished = await register('vanished');
+      vanished.ws.socket.pause();
+      const deadline = Date.now() + 5000;
+      while ((await connected()) > 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+      assert.equal(await connected(), 1, 'a silent folder is dropped, one that answers pings stays');
+      vanished.ws.socket.destroy();
+      assert.equal(healthy.ws.readyState, 1);
+
+      // A message cut into endless fragments must not fill the memory.
+      const flood = await register('flood');
+      const fragment = Buffer.alloc(14 + 1024 * 1024);
+      fragment[0] = 0x00;
+      fragment[1] = 0x80 | 127;
+      fragment.writeBigUInt64BE(1024n * 1024n, 2);
+      let dropped = false;
+      flood.ws.socket.on('close', () => (dropped = true));
+      for (let i = 0; i < 20 && !dropped; i++) await new Promise((r) => flood.ws.socket.write(fragment, r));
+      await waitFor(() => dropped, 'a message over 16 MB must close the connection');
+    } finally {
+      await srv.close();
+    }
+
+    // Closing the server does not depend on the goodwill of its clients.
+    const closing = await startServer('closing');
+    const deaf = net.connect({ port: closing.port, host: '127.0.0.1', allowHalfOpen: true });
+    deaf.on('error', () => {});
+    deaf.write(
+      'GET /ws/host HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'
+    );
+    await new Promise((r) => deaf.once('data', r));
+    const message = Buffer.from('{"type":"register_workspace","name":"deaf"}');
+    deaf.write(Buffer.concat([Buffer.from([0x81, 0x80 | message.length, 0, 0, 0, 0]), message]));
+    await new Promise((r) => deaf.once('data', r));
+    const closed = await Promise.race([closing.close().then(() => true), new Promise((r) => setTimeout(r, 5000, false))]);
+    deaf.destroy();
+    assert.ok(closed, 'close() must not wait for a silent client');
+  },
+
+  async 'connector: gives up cleanly when it should, and never leaks a connection'() {
+    const sockets = new Set();
+    let onUpgrade;
+    const fake = http.createServer();
+    fake.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.on('error', () => {});
+      socket.on('close', () => sockets.delete(socket));
+    });
+    fake.on('upgrade', (req, socket) => {
+      // Node leaves upgraded sockets half-open and unread: without this, the end of a connection goes unnoticed.
+      socket.on('end', () => socket.end()).resume();
+      onUpgrade(req, socket);
+    });
+    await new Promise((done) => fake.listen(0, '127.0.0.1', done));
+    const fakeUrl = `http://127.0.0.1:${fake.address().port}`;
+    const accept = (req) =>
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${crypto
+        .createHash('sha1')
+        .update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest('base64')}\r\n\r\n`;
+    const srv = await startServer('connector');
+    const events = [];
+    const open = (id, options = {}) =>
+      connectWorkspace({
+        hubUrl: urlOf(srv),
+        dir: tmpRoot,
+        name: 'same',
+        initialRetryMs: 20,
+        onStatus: (state) => events.push(`${id}:${state}`),
+        ...options
+      });
+    try {
+      await assert.rejects(open(0, { dir: path.join(tmpRoot, 'missing') }), /Folder not found/);
+
+      // The server answers 502 with a body nobody reads, as a proxy does while Sibidi restarts.
+      onUpgrade = (req, socket) => socket.write(`HTTP/1.1 502 Bad Gateway\r\nContent-Length: 5000\r\n\r\n${'x'.repeat(5000)}`);
+      for (let i = 0; i < 3; i++) await assert.rejects(connectWebSocket(fakeUrl), /HTTP 502/);
+      await waitFor(() => sockets.size === 0, 'refused connections must be released');
+
+      // Connected, or not even that, and then silence.
+      onUpgrade = (req, socket) => socket.write(accept(req));
+      await assert.rejects(open(0, { hubUrl: fakeUrl, registerTimeoutMs: 100 }), /did not confirm/);
+      onUpgrade = () => {};
+      await assert.rejects(connectWebSocket(fakeUrl, { timeoutMs: 100 }), /Timed out/);
+      await waitFor(() => sockets.size === 0, 'abandoned connections must be released');
+
+      // A message sent together with the handshake answer is not lost.
+      const hello = Buffer.from('{"type":"hello"}');
+      onUpgrade = (req, socket) => socket.write(Buffer.concat([Buffer.from(accept(req)), Buffer.from([0x81, hello.length]), hello]));
+      const early = await connectWebSocket(fakeUrl);
+      let received = '';
+      early.on('message', (raw) => (received = raw));
+      await waitFor(() => received === hello.toString(), 'the first message must arrive');
+      early.close();
+
+      // Two connectors under one name: the newer one stays, instead of both taking turns forever.
+      const older = await open(1);
+      const newer = await open(2);
+      await waitFor(() => events.includes('1:replaced'), 'the older connector must be told');
+      await new Promise((r) => setTimeout(r, 200));
+      assert.deepEqual(events, ['1:connected', '2:connected', '1:replaced']);
+      assert.deepEqual([older.isConnected(), newer.isConnected()], [false, true]);
+      newer.close();
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await Promise.all([srv.close(), new Promise((done) => fake.close(done))]);
+    }
+  },
+
+  'files: a project opened through a link, private subfolders, unusual names'() {
+    const real = path.join(tmpRoot, 'files-real');
+    const link = path.join(tmpRoot, 'files-link');
+    fs.mkdirSync(path.join(real, 'private'), { recursive: true });
+    fs.writeFileSync(path.join(real, 'a.txt'), 'needle');
+    fs.symlinkSync(real, link, 'junction');
+    assert.deepEqual(listDirFiles(link).map((e) => e.path), ['a.txt', 'private']);
+    assert.equal(readDirFile(link, 'a.txt').path, 'a.txt');
+    assert.equal(searchDirFiles(link, 'needle').matches[0].path, 'a.txt');
+    assert.equal(writeDirFile(link, 'sub/b.txt', 'x').path, 'sub/b.txt');
+    assert.equal(deleteDirFile(link, 'sub/b.txt').deleted, 'sub/b.txt');
+
+    // Two dots are only a way out when they are the whole name.
+    assert.equal(writeDirFile(real, '..notes/c.txt', 'x').path, '..notes/c.txt');
+    for (const out of ['..', '../x.txt', 'sub/../../x.txt']) assert.throws(() => writeDirFile(real, out, 'x'), /Access denied/);
+
+    const readdirSync = fs.readdirSync;
+    let refused = 'private';
+    fs.readdirSync = (dir, ...rest) => {
+      if (path.basename(String(dir)) === refused) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      return readdirSync(dir, ...rest);
+    };
+    try {
+      assert.ok(listDirFiles(real).some((e) => e.path === 'a.txt'), 'one private subfolder must not hide the project');
+      assert.equal(searchDirFiles(real, 'needle').count, 1);
+      refused = 'files-real';
+      assert.throws(() => listDirFiles(real), /EACCES/, 'the requested folder itself still reports the problem');
+      assert.throws(() => searchDirFiles(real, 'needle'), /EACCES/);
+    } finally {
+      fs.readdirSync = readdirSync;
+    }
+  },
+
+  'resilience: a failed periodic save, and a very long agent id'() {
+    const store = new PersistentMissionStore(path.join(tmpRoot, 'resilience', 'state.json'));
+    const tick = store._gcTimer._onTimeout;
+    const { error } = console;
+    const logged = [];
+    try {
+      console.error = (line) => logged.push(line);
+      store.missions.set('sb_old', { key: 'sb_old', status: 'CREATED', expiresAt: 1 });
+      store.save = () => {
+        throw Object.assign(new Error("ENOSPC: no space left on device, open 'C:\\secret'"), { code: 'ENOSPC' });
+      };
+      tick.call(store._gcTimer);
+    } finally {
+      console.error = error;
+      delete store.save;
+      store.close();
+    }
+    assert.deepEqual(logged, ['[Sibidi] Could not save the state file (ENOSPC).']);
+
+    const startedAt = performance.now();
+    assert.ok(normalizeAgentId(`a${'-'.repeat(16_000)}a`).length <= 128);
+    assert.ok(performance.now() - startedAt < 100, 'one request must not hold the server for half a second');
+    assert.equal(normalizeAgentId(' Claude  Code '), 'claude-code');
+  },
+
+  'wiring: every environment variable read by the code is documented'() {
+    const read = (name) => fs.readFileSync(path.join(projectRoot, name), 'utf8');
+    const files = fs.readdirSync(path.join(projectRoot, 'src'), { recursive: true }).filter((name) => name.endsWith('.js'));
+    const names = new Set(
+      files.flatMap((name) =>
+        [...read(path.join('src', name)).matchAll(/process\.env\.([A-Z_]+)|numberSetting\('([A-Z_]+)'/g)].map((m) => m[1] ?? m[2])
+      )
+    );
+    // Kept only so that installations older than version 2.2 keep working.
+    assert.ok(names.delete('AGENTBRIDGE_URL'));
+    assert.ok(names.size >= 20, `found ${names.size}`);
+    const readme = read('README.md');
+    for (const name of names) assert.ok(readme.includes(`\`${name}\``), `${name} is missing from README.md`);
   },
 
   async 'global English: no French left in src/'() {

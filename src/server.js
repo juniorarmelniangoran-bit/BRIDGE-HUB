@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
-import { attachWebSocketServer } from './ws.js';
+import { WS_REPLACED, attachWebSocketServer } from './ws.js';
 import { listDirFiles, readDirFile, writeDirFile, deleteDirFile, searchDirFiles } from './fs-ops.js';
 import { PersistentMissionStore, STATUS } from './store.js';
 import { TrustAuthority, buildTrustProfile, normalizeAgentId } from './trust.js';
@@ -29,6 +29,7 @@ const MAX_LIST = 200;
 const MAX_CHECKPOINTS = 50;
 const WS_REGISTER_TIMEOUT_MS = 10_000;
 const WS_UNREGISTERED_MAX_BYTES = 64 * 1024;
+const WS_HEARTBEAT_MS = 25_000;
 const MAX_TTL_MINUTES = 1440;
 const SPACE_GC_INTERVAL_MS = 5 * 60_000;
 const DISK_BLOCK_BYTES = 4096;
@@ -55,6 +56,8 @@ export function parseUsersMap(raw = '') {
     const user = trimmed.slice(0, Math.max(idx, 0)).trim();
     const token = trimmed.slice(idx + 1).trim();
     if (!user || !token) throw malformed(` at entry ${i + 1}`);
+    // Two users with one token would be a single account, able to open each other's folders.
+    if (map.has(token) && map.get(token) !== user) throw malformed(`: entry ${i + 1} reuses another user's token`);
     map.set(token, user);
   });
   if (map.size === 0) throw malformed('');
@@ -330,10 +333,17 @@ function isLoopbackUrl(value) {
   }
 }
 
-/** A website open in the user's browser trying to drive a Sibidi server running on their own machine. */
-function isDriveByRequest(req) {
-  const { origin, host } = req.headers;
-  return Boolean(origin) && isLoopbackUrl(`http://${host}`) && !isLoopbackUrl(origin);
+/**
+ * A website open in the user's browser trying to drive a server that asks for no token. The Host header is no
+ * help: with DNS rebinding, a website reaches this machine under its own domain name.
+ */
+function isWebsiteRequest(req) {
+  const { origin } = req.headers;
+  return Boolean(origin) && !isLoopbackUrl(origin);
+}
+
+function isFromThisMachine(req) {
+  return /^(::ffff:)?127\.|^::1$/.test(req.socket.remoteAddress || '');
 }
 
 function toolOk(data) {
@@ -441,15 +451,29 @@ export function startBridgeServer({
   maxWorkspaceMb = numberSetting('SIBIDI_MAX_WORKSPACE_MB', 50),
   // How long a shared folder outlives its key, for whoever still wants to copy the files off the server.
   workspaceGraceMs = numberSetting('SIBIDI_WORKSPACE_GRACE_MINUTES', 60) * 60_000,
-  spaceGcIntervalMs = SPACE_GC_INTERVAL_MS
+  spaceGcIntervalMs = SPACE_GC_INTERVAL_MS,
+  heartbeatMs = WS_HEARTBEAT_MS
 } = {}) {
   const usersMap = parseUsersMap(usersRaw);
+  // Tokens are compared without the spaces around them, so a code copied with one must not lock everyone out.
+  const sharedCode = String(inviteCode).trim();
   fs.mkdirSync(workspacesRoot, { recursive: true });
-  const authMode = usersMap.size > 0 ? 'users' : inviteCode ? 'invite' : 'open';
+  const authMode = usersMap.size > 0 ? 'users' : sharedCode ? 'invite' : 'open';
   const trust = new TrustAuthority({ keyFile: trustKeyFile, privateKey: trustPrivateKey });
   const store = new PersistentMissionStore(stateFile);
   const limiter = new RateLimiter(rateLimits);
   const startedAt = Date.now();
+  // Open mode gives full access to the connected folders. An explicit HOST is the user's decision to share it.
+  const localOnly = authMode === 'open' && !host;
+
+  /** Why a request cannot be served without authentication, or an empty string. */
+  function openModeRefusal(req) {
+    if (authMode !== 'open') return '';
+    if (localOnly && !isFromThisMachine(req)) {
+      return 'This Sibidi server has no authentication and only answers on its own machine. Set BRIDGE_USERS or --invite to share it.';
+    }
+    return isWebsiteRequest(req) ? 'Browser requests from other websites are not allowed without authentication.' : '';
+  }
 
   // Scores only count receipts this server can prove: edited or foreign-key receipts stay on disk but are ignored.
   const provenReceipts = store.receipts.filter((r) => trust.verifyReceipt(r));
@@ -467,7 +491,7 @@ export function startBridgeServer({
       return usersMap.get(clean) || null;
     }
     if (authMode === 'invite') {
-      return clean === inviteCode ? 'shared' : null;
+      return clean === sharedCode ? 'shared' : null;
     }
     return 'default';
   }
@@ -759,6 +783,23 @@ export function startBridgeServer({
     });
   }
 
+  // File changes still running, per key. Delivering in the meantime would leave them out of the signed receipt.
+  const runningChanges = new Map();
+
+  async function changeFiles(mission, method, params) {
+    assertEditable(mission);
+    runningChanges.set(mission.key, (runningChanges.get(mission.key) ?? 0) + 1);
+    try {
+      const res = await runWorkspaceOp(mission, method, params);
+      recordChange(mission, method === 'delete_file' ? `deleted:${res.deleted}` : res.path);
+      return res;
+    } finally {
+      const left = runningChanges.get(mission.key) - 1;
+      if (left > 0) runningChanges.set(mission.key, left);
+      else runningChanges.delete(mission.key);
+    }
+  }
+
   function checkpointKey(mission, args) {
     const progressSummary = textArg(args, 'progress_summary', { required: true });
     const agentName = textArg(args, 'agent_name', { max: MAX_NAME });
@@ -795,6 +836,9 @@ export function startBridgeServer({
     const agentName = textArg(args, 'agent_name', { max: MAX_NAME });
     if (mission.status === STATUS.CREATED) {
       return toolErr('Cannot deliver a key that nobody has claimed. Call open_key first.');
+    }
+    if (runningChanges.has(mission.key)) {
+      return toolErr('A file change is still in progress on this mission. Wait for its answer, then deliver again.');
     }
     if (mission.status !== STATUS.DELIVERED) store.telemetry.keysDelivered += 1;
     mission.status = STATUS.DELIVERED;
@@ -938,17 +982,10 @@ export function startBridgeServer({
         return toolOk(res);
       }
 
-      assertEditable(mission);
-      if (name === 'write_file') {
-        // Without this check a forgotten argument would silently empty an existing file.
-        if (typeof args.content !== 'string') return toolErr('"content" is required and must be a string.');
-        const res = await runWorkspaceOp(mission, 'write_file', { path: target, content: args.content });
-        recordChange(mission, res.path);
-        return toolOk(res);
-      }
-      const res = await runWorkspaceOp(mission, 'delete_file', { path: target });
-      recordChange(mission, `deleted:${res.deleted}`);
-      return toolOk(res);
+      if (name === 'delete_file') return toolOk(await changeFiles(mission, name, { path: target }));
+      // Without this check a forgotten argument would silently empty an existing file.
+      if (typeof args.content !== 'string') return toolErr('"content" is required and must be a string.');
+      return toolOk(await changeFiles(mission, 'write_file', { path: target, content: args.content }));
     } catch (err) {
       return toolErr(`Error (${name}): ${toEnglishError(err.message)}`);
     }
@@ -987,7 +1024,12 @@ export function startBridgeServer({
           throw new HttpError(400, `A JSON-RPC batch must contain 1 to ${MAX_BATCH_CALLS} requests.`);
         }
         if (payload.length > 1) assertWithinRate(req, 'mcp', { token: callerToken, cost: payload.length - 1 });
-        result = (await Promise.all(payload.map((rpc) => handleRpc(rpc, callerToken, session)))).filter(Boolean);
+        result = [];
+        // In order: an agent that sends "write, then deliver" in one batch expects the write to come first.
+        for (const rpc of payload) {
+          const reply = await handleRpc(rpc, callerToken, session);
+          if (reply) result.push(reply);
+        }
       } else {
         result = await handleRpc(payload, callerToken, session);
       }
@@ -1096,7 +1138,12 @@ export function startBridgeServer({
     if (pathname === '/mcp' || pathname === '/') {
       if (req.method === 'GET') {
         if (pathname === '/mcp') assertWithinRate(req, 'mcp');
-        const isBrowser = (req.headers.accept || '').includes('text/html');
+        const accept = req.headers.accept || '';
+        if (accept.includes('text/event-stream')) {
+          // Required by the MCP specification. Clients take any other answer for a broken stream and reconnect forever.
+          return sendJson(res, 405, { error: 'This server does not offer an event stream.' }, { Allow: 'POST, DELETE' });
+        }
+        const isBrowser = accept.includes('text/html');
         if (pathname === '/' && isBrowser && (await sendLandingPage(res))) return;
         return sendJson(res, 200, {
           name: PRODUCT,
@@ -1106,9 +1153,8 @@ export function startBridgeServer({
           authMode
         });
       }
-      if (authMode === 'open' && isDriveByRequest(req)) {
-        return sendJson(res, 403, { error: 'Cross-site browser requests to a local Sibidi server are not allowed.' });
-      }
+      const refusal = openModeRefusal(req);
+      if (refusal) return sendJson(res, 403, { error: refusal });
       if (req.method === 'DELETE') {
         res.writeHead(204, CORS_HEADERS);
         return res.end();
@@ -1139,7 +1185,7 @@ export function startBridgeServer({
     const refuse = (status, header = '') =>
       socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n${header}\r\n`, () => socket.destroy());
     if (!parseRequestUrl(req)) return refuse('400 Bad Request');
-    if (authMode === 'open' && isDriveByRequest(req)) return refuse('403 Forbidden');
+    if (openModeRefusal(req)) return refuse('403 Forbidden');
     const seconds = retryAfterSeconds(req, 'ws');
     if (seconds > 0) return refuse('429 Too Many Requests', `Retry-After: ${seconds}\r\n`);
     upgrades.emit('upgrade', req, socket, head);
@@ -1148,7 +1194,7 @@ export function startBridgeServer({
   attachWebSocketServer(upgrades, {
     pathPrefix: '/ws/host',
     onConnection: (ws) => {
-      let registeredKey = null;
+      let entry = null;
       // Without a listener, a client dropping its connection abruptly would crash the whole process.
       ws.on('error', () => {});
 
@@ -1158,13 +1204,19 @@ export function startBridgeServer({
       let unregisteredBytes = 0;
       const limitUnregistered = (chunk) => {
         unregisteredBytes += chunk.length;
-        if (!registeredKey && unregisteredBytes > WS_UNREGISTERED_MAX_BYTES) ws.socket.destroy();
+        if (!entry && unregisteredBytes > WS_UNREGISTERED_MAX_BYTES) ws.socket.destroy();
       };
       ws.socket.on('data', limitUnregistered);
 
+      // Every client answers pings. One that ignored two of them is gone, even if its network never said so:
+      // keeping it would let calls time out one by one against a folder that still looks connected.
+      let unanswered = 0;
+      ws.socket.on('data', () => (unanswered = 0));
       const hb = setInterval(() => {
-        if (ws.readyState === 1) ws.ping('hb');
-      }, 25_000);
+        if (unanswered >= 2) return ws.socket.destroy();
+        unanswered += 1;
+        ws.ping('hb');
+      }, heartbeatMs);
       if (hb.unref) hb.unref();
 
       ws.on('message', (raw) => {
@@ -1175,30 +1227,26 @@ export function startBridgeServer({
           return;
         }
         if (msg?.type === 'register_workspace') {
+          // One folder per connection: a second name would outlive the connection in the list.
+          if (entry) return;
           const owner = resolveOwner(msg.token || msg.inviteCode || '');
           if (!owner) {
             ws.sendJSON({ type: 'register_error', error: 'Invalid token or invite code.' });
             return ws.close(1008, 'Invalid auth');
           }
-          const name = String(msg.name || 'project').trim();
+          const name = String(msg.name ?? '').trim() || 'project';
           const compositeKey = `${owner}:${name}`;
 
-          const previous = remoteWorkspaces.get(compositeKey);
-          if (previous && previous.ws !== ws) {
-            try {
-              previous.ws.close(1000, 'replaced_by_reconnect');
-            } catch {}
-          }
+          remoteWorkspaces.get(compositeKey)?.ws.close(WS_REPLACED, 'replaced_by_reconnect');
 
-          registeredKey = compositeKey;
+          entry = { owner, name, ws, pendingRpc: new Map() };
           clearTimeout(registerTimer);
           ws.socket.off('data', limitUnregistered);
-          remoteWorkspaces.set(compositeKey, { owner, name, ws, pendingRpc: new Map() });
+          remoteWorkspaces.set(compositeKey, entry);
           ws.sendJSON({ type: 'registered', owner, name });
           return;
         }
-        if (msg?.type === 'rpc_response' && registeredKey) {
-          const entry = remoteWorkspaces.get(registeredKey);
+        if (msg?.type === 'rpc_response') {
           const pending = entry?.pendingRpc.get(msg.id);
           if (!pending) return;
           entry.pendingRpc.delete(msg.id);
@@ -1210,12 +1258,13 @@ export function startBridgeServer({
       ws.on('close', () => {
         clearInterval(hb);
         clearTimeout(registerTimer);
-        if (registeredKey) {
-          const current = remoteWorkspaces.get(registeredKey);
-          if (current && current.ws === ws) {
-            remoteWorkspaces.delete(registeredKey);
-          }
+        if (!entry) return;
+        const compositeKey = `${entry.owner}:${entry.name}`;
+        if (remoteWorkspaces.get(compositeKey) === entry) remoteWorkspaces.delete(compositeKey);
+        for (const pending of entry.pendingRpc.values()) {
+          pending.reject(new Error(`The remote folder "${entry.name}" disconnected before answering. Check the files before trying again.`));
         }
+        entry.pendingRpc.clear();
       });
     }
   });
@@ -1230,6 +1279,7 @@ export function startBridgeServer({
         server,
         port: server.address().port,
         authMode,
+        localOnly,
         close: async () => {
           clearInterval(spaceGcTimer);
           limiter.close();

@@ -27,7 +27,9 @@ The MCP endpoint is `http://localhost:8787/mcp`. To let agents work on a project
 node src/cli.js connect ./my-project --hub http://localhost:8787 --name my-project
 ```
 
-Without users or an invite code the server runs in open mode: anyone who can reach port 8787 can use the connected folders. That is fine on your own machine, not on a shared network. Add `--invite YOUR_CODE` to both commands to require a code (`node src/cli.js server --invite YOUR_CODE`).
+Without users or an invite code the server runs in open mode: no token is asked for, and only programs on the same machine can use it. To reach it from another machine, add `--invite YOUR_CODE` to both commands (`node src/cli.js server --invite YOUR_CODE`).
+
+Give each folder its own `--name`. If two connections use the same name, the newer one takes over and the other stops.
 
 ## Connect your agent
 
@@ -208,8 +210,16 @@ Render's free plan has no persistent disk, so mission keys and receipts are lost
 | `BRIDGE_INVITE_CODE` | One shared code, used when `BRIDGE_USERS` is empty |
 | `SIBIDI_TRUST_PRIVATE_KEY` | Ed25519 signing key; created in `data/` when not set |
 | `SIBIDI_DOMAIN` | Public domain served by Caddy |
-| `PORT`, `HOST` | Listening port (default 8787) and address (default: all) |
+| `PORT` | Listening port (default 8787) |
+| `HOST` | Listening address (default: all). In open mode, other machines are refused unless you set it, for example to `0.0.0.0`; anyone who can reach the server can then use the connected folders |
 | `STATE_FILE`, `WORKSPACES_DIR` | Where keys, receipts and shared files are stored |
+
+Settings of the `connect` and `mcp-stdio` commands, read on the machine where you run them. The options `--hub` and `--token` take precedence.
+
+| Variable | Purpose |
+| :--- | :--- |
+| `SIBIDI_URL` | Address of the Sibidi server (default `http://localhost:8787`) |
+| `SIBIDI_TOKEN` | Your token or invite code. `BRIDGE_TOKEN`, the earlier name, still works |
 
 Limits, all optional. `0` turns a limit or the quota off, and an invalid value stops the server at startup.
 

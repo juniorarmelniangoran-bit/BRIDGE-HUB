@@ -15,6 +15,7 @@ const RECEIPT_FIELDS = [
 const IDENTITY_FIELDS = ['is_self_verified', 'issuer_user', 'worker_user'];
 const FULL_RECEIPT_FIELDS = [...RECEIPT_FIELDS, ...IDENTITY_FIELDS].sort();
 const MAX_AGENT_ID_LENGTH = 128;
+const MAX_RAW_NAME_LENGTH = 1024;
 const MAX_PUBLISHED_RECEIPTS = 100;
 
 // A verification without a proven third party counts for a tenth of a mission, and all of them together for
@@ -37,6 +38,8 @@ export function canonicalJson(value) {
 /** "Claude Code", "claude code" and "claude-code" are the same agent. */
 export function normalizeAgentId(name) {
   return String(name ?? '')
+    // Trimming dashes takes quadratic time, and GET /v1/trust/:agent_id accepts a URL of several kilobytes.
+    .slice(0, MAX_RAW_NAME_LENGTH)
     .normalize('NFKC')
     .trim()
     .toLowerCase()
@@ -64,8 +67,9 @@ function isUser(name) {
 }
 
 /**
- * Exactly the known fields, with or without the three identity fields, all flat. The signature already covers any extra field; checking the
- * shape first keeps hostile input (thousands of nested arrays) away from the recursive canonicalJson.
+ * Exactly the known fields, with or without the three identity fields, all flat. The signature already covers any
+ * extra field; checking the shape first keeps hostile input (thousands of nested arrays) away from the recursive
+ * canonicalJson.
  */
 export function isWellFormedReceipt(r) {
   if (!r || typeof r !== 'object' || Array.isArray(r)) return false;

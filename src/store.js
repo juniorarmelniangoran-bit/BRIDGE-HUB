@@ -9,7 +9,7 @@ export const STATUS = Object.freeze({
   VERIFIED: 'VERIFIED'
 });
 
-// Statuses written by AgentBridge <= 2.1 (ab_... keys).
+// Statuses written before version 2.2 (ab_... keys).
 const LEGACY_STATUS = {
   pending: STATUS.CREATED,
   in_progress: STATUS.CLAIMED,
@@ -55,7 +55,14 @@ export class PersistentMissionStore {
       fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
       this._load();
     }
-    this._gcTimer = setInterval(() => this.pruneExpired(), 60_000);
+    this._gcTimer = setInterval(() => {
+      try {
+        this.pruneExpired();
+      } catch (err) {
+        // A full disk or a locked file must not take the server down. The next change saves everything again.
+        console.error(`[Sibidi] Could not save the state file (${err.code || err.message}).`);
+      }
+    }, 60_000);
     if (this._gcTimer.unref) this._gcTimer.unref();
   }
 

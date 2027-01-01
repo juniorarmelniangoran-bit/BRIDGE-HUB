@@ -657,7 +657,7 @@
     <div class="eyebrow">Universal Agent Relay Protocol</div>
     <h1>One key to hand work between AI agents.</h1>
     <p class="subtitle">
-      Package a surgical mission into a single <code>sb_...</code> key. Cut token burn by 70–80% with zero-rescan file scopes, survive 5-hour limits with lossless checkpoints, and emit Ed25519 execution proofs.
+      Package a surgical mission into a single <code>sb_...</code> key. Eliminate repeated repo rescans with targeted file scopes, survive 5-hour limits with lossless checkpoints, and emit Ed25519 execution proofs.
     </p>
 
     <div class="endpoint-card">
@@ -673,7 +673,8 @@
         <div class="tabs" role="tablist">
           <button type="button" class="tab-btn active" data-client="claude">Claude Code</button>
           <button type="button" class="tab-btn" data-client="cursor">Cursor</button>
-          <button type="button" class="tab-btn" data-client="gemini">Gemini / Antigravity</button>
+          <button type="button" class="tab-btn" data-client="gemini">Gemini CLI</button>
+          <button type="button" class="tab-btn" data-client="antigravity">Antigravity</button>
           <button type="button" class="tab-btn" data-client="codex">Codex</button>
         </div>
         <div class="config-controls">
@@ -739,7 +740,6 @@
 
       <div class="band-actions">
         <button type="button" class="band-link" id="openEndpointsBtn">Endpoints</button>
-        <a class="band-link" href="https://github.com/juniorarmelniangoran-bit/BRIDGE-HUB" target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </div>
   </footer>
@@ -817,6 +817,13 @@
         if (client === 'gemini') {
           return JSON.stringify(
             { mcpServers: { sibidi: { httpUrl: url } } },
+            null,
+            2
+          );
+        }
+        if (client === 'antigravity') {
+          return JSON.stringify(
+            { mcpServers: { sibidi: { serverUrl: url } } },
             null,
             2
           );
