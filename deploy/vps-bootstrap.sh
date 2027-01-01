@@ -12,6 +12,7 @@
 #   SIBIDI_DOMAIN              public domain whose DNS A record points to this server
 #   REPO_URL                   git repository to install (first run only)
 #   SIBIDI_TRUST_PRIVATE_KEY   optional Ed25519 key; generated in data/ when missing
+#   SIBIDI_RATE_LIMIT_MCP...   optional limits, see LIMIT_SETTINGS below and README.md
 #
 # This script never writes your secrets to a file. To avoid passing them on every run, create
 # /etc/sibidi/settings yourself; the script makes it readable by root only.
@@ -29,6 +30,16 @@ readonly SSHD_DROPIN=/etc/ssh/sshd_config.d/00-sibidi-hardening.conf
 readonly HEALTH_URL=http://127.0.0.1:8787/health
 readonly CONTAINER_UID=1000 # the "node" user of the official Node image
 readonly MIN_SECRET_LENGTH=16
+readonly LIMIT_SETTINGS=(
+  SIBIDI_RATE_LIMIT_MCP
+  SIBIDI_RATE_LIMIT_TRUST
+  SIBIDI_RATE_LIMIT_VERIFY
+  SIBIDI_RATE_LIMIT_WS
+  SIBIDI_RATE_LIMIT_WINDOW_SECONDS
+  SIBIDI_TRUSTED_PROXIES
+  SIBIDI_MAX_WORKSPACE_MB
+  SIBIDI_WORKSPACE_GRACE_MINUTES
+)
 
 log() { printf '\n[sibidi] %s\n' "$*"; }
 warn() { printf '[sibidi] WARNING: %s\n' "$*" >&2; }
@@ -51,9 +62,18 @@ load_setting() {
 load_settings() {
   local name
   if [[ -f $SETTINGS_FILE ]]; then chmod 600 "$SETTINGS_FILE"; fi
-  for name in BRIDGE_USERS BRIDGE_INVITE_CODE SIBIDI_DOMAIN REPO_URL SIBIDI_TRUST_PRIVATE_KEY; do
+  for name in BRIDGE_USERS BRIDGE_INVITE_CODE SIBIDI_DOMAIN REPO_URL SIBIDI_TRUST_PRIVATE_KEY "${LIMIT_SETTINGS[@]}"; do
     load_setting "$name"
   done
+}
+
+# Sibidi refuses to start with an invalid limit. Found out later, a typo would take a running server down.
+check_limits() {
+  local name
+  for name in "${LIMIT_SETTINGS[@]}"; do
+    [[ ${!name:-0} =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "$name must be a plain number, for example 100."
+  done
+  [[ ! ${SIBIDI_RATE_LIMIT_WINDOW_SECONDS:-60} =~ ^0 ]] || die "SIBIDI_RATE_LIMIT_WINDOW_SECONDS must be at least 1."
 }
 
 # Anyone who can reach a server in open mode can read and write the connected folders.
@@ -92,6 +112,7 @@ preflight() {
   [[ ${VERSION_ID:-} == 24.04 ]] || warn "Written for Ubuntu 24.04, found ${VERSION_ID:-unknown}."
   load_settings
   check_authentication
+  check_limits
   check_source
   if [[ -z ${SIBIDI_DOMAIN:-} ]]; then
     warn "SIBIDI_DOMAIN is not set: Caddy will only answer on https://localhost."

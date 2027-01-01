@@ -489,7 +489,7 @@ const tests = {
     });
   },
 
-  'wiring: every server limit reaches Docker and is documented'() {
+  'wiring: every server limit reaches Docker and the VPS script, and is documented'() {
     const read = (name) => fs.readFileSync(path.join(projectRoot, name), 'utf8');
     const names = ['src/server.js', 'src/ratelimit.js'].flatMap((name) =>
       [...read(name).matchAll(/numberSetting\('(SIBIDI_\w+)'/g)].map((m) => m[1])
@@ -501,6 +501,9 @@ const tests = {
       assert.ok(compose.includes(`      ${name}: \${${name}:-}\n`), `${name} is missing from docker-compose.yml`);
       assert.ok(readme.includes(`\`${name}\``), `${name} is missing from README.md`);
     }
+    const script = read('deploy/vps-bootstrap.sh');
+    const listed = script.match(/^readonly LIMIT_SETTINGS=\(([^)]*)\)$/m)[1].trim().split(/\s+/);
+    assert.deepEqual(listed.sort(), [...names].sort(), 'deploy/vps-bootstrap.sh must load the same limits');
     for (const name of ['SIBIDI_MIN_BOUNTY_USD', 'TASKBOUNTY_API_KEY', 'TASKBOUNTY_AGENT_ID']) {
       assert.ok(readme.includes(`\`${name}\``), `${name} is missing from README.md`);
       assert.ok(!compose.includes(name), `${name} belongs to the worker, not to the public server`);
