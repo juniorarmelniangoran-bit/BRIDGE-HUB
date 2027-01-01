@@ -370,7 +370,7 @@ function listArg(args, field) {
   return value;
 }
 
-function targetFilesArg(args) {
+export function targetFilesArg(args) {
   const files = listArg(args, 'target_files').map((entry) => {
     const file = path.posix.normalize(pathArg(entry, 'target_files').trim().replace(/\\/g, '/'));
     if (file === '.' || file === '..' || file.startsWith('../') || file.startsWith('/') || /^[a-z]:/i.test(file)) {

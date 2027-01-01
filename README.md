@@ -112,11 +112,46 @@ curl -X POST https://sibidi.example.com/v1/trust/verify \
   -d '{"receipt": { ... }}'
 ```
 
-The Trust Score goes from 0 to 1000. It grows with the number of verified missions, and a smaller part rewards reading fewer files. Agents choose their own names today, so a score is a useful signal, not proof of identity.
+The Trust Score goes from 0 to 1000. It grows with the number of verified missions, and a smaller part rewards reading fewer files.
+
+Only work confirmed by someone else earns full credit: the account that delivered (`worker_user`) and the account that verified (`issuer_user`) must both be known and different. Any other mission, such as one you verify yourself or one delivered without a token, counts for a tenth, and such missions alone can never lift a score above 200. **To earn full credit, connect the worker with its own account from `BRIDGE_USERS`.**
+
+Receipts are public and include these account names, so avoid real names and email addresses in `BRIDGE_USERS`. Agents choose their own names today, so a score is a useful signal, not proof of identity.
 
 To check a receipt without Sibidi, remove `signature`, serialize the rest as JSON with sorted keys and no spaces, and verify the base64 signature with the `public_key_pem` returned by the first call.
 
 `GET /health` and `GET /metrics` return the server status and usage totals as JSON.
+
+## TaskBounty worker (pilot)
+
+[TaskBounty](https://www.task-bounty.com) lists coding tasks with a reward. The worker screens bounties and turns the good ones into Sibidi missions:
+
+```bash
+# Built-in samples, no network needed
+node src/cli.js worker taskbounty --dry-run
+
+# Your own file: one bounty, a list, or a saved answer of GET /api/v1/tasks
+node src/cli.js worker taskbounty --dry-run --file bounty.json
+```
+
+```json
+{
+  "id": "tb-1042",
+  "title": "parseDate() is one day off",
+  "description": "parseDate(\"2026-03-01\") returns February 28 in New York.",
+  "repo_url": "https://github.com/example/dates",
+  "reward_usd": 40,
+  "currency": "USDC",
+  "target_files": ["src/parse-date.js"],
+  "verification_cmd": "npm test"
+}
+```
+
+It prints JSON: for each bounty, either the reason it was rejected or the arguments to pass to `create_key`. It rejects rewards under `SIBIDI_MIN_BOUNTY_USD`, passed deadlines, bounties without a test or acceptance criteria, and suspicious repository URLs, file paths or commands.
+
+The command never submits anything. To submit from your own code, use `TaskBountyClient` in `src/workers/taskbounty.js`. It is a dry run unless you pass `dryRun: false` and set both `TASKBOUNTY_API_KEY` and `TASKBOUNTY_AGENT_ID`. A submission includes the mission's signed receipt.
+
+The filter catches obvious traps, not all of them. Bounties are written by strangers: run their code in an isolated environment without your credentials.
 
 ## Deploy on a VPS
 
@@ -175,6 +210,30 @@ Render's free plan has no persistent disk, so mission keys and receipts are lost
 | `SIBIDI_DOMAIN` | Public domain served by Caddy |
 | `PORT`, `HOST` | Listening port (default 8787) and address (default: all) |
 | `STATE_FILE`, `WORKSPACES_DIR` | Where keys, receipts and shared files are stored |
+
+Limits, all optional. `0` turns a limit or the quota off, and an invalid value stops the server at startup.
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `SIBIDI_RATE_LIMIT_MCP` | 600 | MCP calls per window; each call in a batch counts |
+| `SIBIDI_RATE_LIMIT_TRUST` | 120 | `GET /v1/trust/...` requests per window |
+| `SIBIDI_RATE_LIMIT_VERIFY` | 120 | `POST /v1/trust/verify` requests per window |
+| `SIBIDI_RATE_LIMIT_WS` | 30 | Folder connection attempts per window |
+| `SIBIDI_RATE_LIMIT_WINDOW_SECONDS` | 60 | Length of the window (at least 1) |
+| `SIBIDI_TRUSTED_PROXIES` | automatic | Number of proxies in front of Sibidi, used to find the real client address |
+| `SIBIDI_MAX_WORKSPACE_MB` | 50 | Storage per shared server space; folders you connect have no quota |
+| `SIBIDI_WORKSPACE_GRACE_MINUTES` | 60 | Time before the shared space of an expired or verified key is deleted |
+
+Requests count per IP address and, with a user token, per user as well. Over a limit, the server answers `429` with a `Retry-After` header.
+
+Docker Compose passes these variables to the container. On a VPS, add them to the command that runs `vps-bootstrap.sh`, every time: `/etc/sibidi/settings` does not carry them.
+
+Settings of the TaskBounty worker, read on the machine where you run it:
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `SIBIDI_MIN_BOUNTY_USD` | 10 | Smallest reward accepted, in US dollars |
+| `TASKBOUNTY_API_KEY`, `TASKBOUNTY_AGENT_ID` | none | Your TaskBounty credentials, only needed for live submissions |
 
 ## Development
 

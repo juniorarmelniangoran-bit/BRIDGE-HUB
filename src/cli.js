@@ -1,7 +1,9 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
 import readline from 'node:readline';
 import { startBridgeServer, toEnglishError } from './server.js';
 import { connectWorkspace } from './connector.js';
+import { SAMPLE_BOUNTIES, triageBounties } from './workers/taskbounty.js';
 
 const DEFAULT_HUB_URL = process.env.SIBIDI_URL || process.env.AGENTBRIDGE_URL || 'http://localhost:8787';
 
@@ -20,6 +22,19 @@ function parseArgs(argv) {
     } else pos.push(argv[i]);
   }
   return { pos, flags };
+}
+
+/** Accepts one bounty, a list of bounties, or a saved answer of TaskBounty's API ({ "data": [...] }). */
+function readBounties(file) {
+  let content;
+  try {
+    // PowerShell 5 starts UTF-8 files with a byte order mark, which JSON.parse refuses.
+    content = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  } catch (err) {
+    throw new Error(`Cannot read the bounty file ${file} (${err.code || 'invalid JSON'}).`);
+  }
+  const bounties = content?.data ?? content;
+  return Array.isArray(bounties) ? bounties : [bounties];
 }
 
 async function main() {
@@ -103,12 +118,38 @@ async function main() {
     return;
   }
 
+  if (cmd === 'worker' && pos[1] === 'taskbounty') {
+    // parseArgs gives a flag the word that follows it, so "--dry-run false" lands here instead of being ignored.
+    if (![undefined, true].includes(flags['dry-run'])) {
+      throw new Error('--dry-run takes no value: this command never submits anything to TaskBounty.');
+    }
+    for (const name of ['file', 'model-hint']) {
+      if (flags[name] === true) throw new Error(`--${name} needs a value.`);
+    }
+    const results = triageBounties(flags.file ? readBounties(flags.file) : SAMPLE_BOUNTIES, {
+      modelHint: flags['model-hint']
+    });
+    const accepted = results.filter((r) => r.accepted).length;
+    const report = {
+      worker: 'taskbounty',
+      dry_run: true,
+      source: flags.file || 'built-in samples',
+      accepted,
+      rejected: results.length - accepted,
+      results
+    };
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+  if (cmd === 'worker') throw new Error('Unknown worker. Available: taskbounty.');
+
   console.log(
     'Sibidi by Coris Labs - universal MCP mission-key gateway\n\n' +
       'Usage:\n' +
       '  sibidi server [--port 8787] [--users "me:tok1,friend:tok2"] [--invite code] [--state-file data/state.json]\n' +
       '  sibidi connect <folder> --hub <URL> [--name my-project] [--token <tok>]\n' +
-      '  sibidi mcp-stdio --hub <URL> [--token <tok>]'
+      '  sibidi mcp-stdio --hub <URL> [--token <tok>]\n' +
+      '  sibidi worker taskbounty --dry-run [--file bounty.json] [--model-hint <model>]'
   );
 }
 
