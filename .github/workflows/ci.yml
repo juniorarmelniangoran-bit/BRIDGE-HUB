@@ -38,6 +38,7 @@ jobs:
         run: |
           address=$(docker compose port caddy 443)
           caddy=https://localhost:${address##*:}
+          echo "Caddy is published on $address"
           curl -fsS http://127.0.0.1:8787/health
           curl -kfsS --retry 10 --retry-delay 2 --retry-all-errors "$caddy/health"
           curl -kfsS "$caddy/v1/trust/ci"
