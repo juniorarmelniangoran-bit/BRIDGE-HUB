@@ -199,13 +199,13 @@ export function connectWebSocket(urlString) {
       const expected = crypto.createHash('sha1').update(wsKey + WS_GUID).digest('base64');
       if (res.headers['sec-websocket-accept'] !== expected) {
         socket.destroy();
-        return reject(new Error('Handshake WebSocket invalide.'));
+        return reject(new Error('Invalid WebSocket handshake.'));
       }
       const ws = new SimpleWebSocket(socket, { isClient: true });
       if (head?.length) ws._onData(head);
       resolve(ws);
     });
-    req.on('response', (res) => reject(new Error(`WebSocket refusé (HTTP ${res.statusCode})`)));
+    req.on('response', (res) => reject(new Error(`WebSocket refused (HTTP ${res.statusCode})`)));
     req.on('error', reject);
     req.end();
   });

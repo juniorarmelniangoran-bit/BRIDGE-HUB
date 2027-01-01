@@ -11,8 +11,16 @@ const RECEIPT_FIELDS = [
   'signature',
   'verified_at'
 ];
+// Added after the first v2.2 receipts, which stay valid without them. All three or none.
+const IDENTITY_FIELDS = ['is_self_verified', 'issuer_user', 'worker_user'];
+const FULL_RECEIPT_FIELDS = [...RECEIPT_FIELDS, ...IDENTITY_FIELDS].sort();
 const MAX_AGENT_ID_LENGTH = 128;
 const MAX_PUBLISHED_RECEIPTS = 100;
+
+// A verification without a proven third party counts for a tenth of a mission, and all of them together for
+// 2.5 missions at most. An agent with nothing else can therefore never score above 200.
+const UNPROVEN_WEIGHT = 0.1;
+const UNPROVEN_CAP = 2.5;
 
 /** Deterministic JSON: object keys sorted recursively, no whitespace. */
 export function canonicalJson(value) {
@@ -51,14 +59,23 @@ function isCount(n) {
   return Number.isSafeInteger(n) && n >= 0;
 }
 
+function isUser(name) {
+  return name === null || (typeof name === 'string' && name !== '');
+}
+
 /**
- * Exactly the seven known fields, all flat. The signature already covers any extra field; checking the
+ * Exactly the known fields, with or without the three identity fields, all flat. The signature already covers any extra field; checking the
  * shape first keeps hostile input (thousands of nested arrays) away from the recursive canonicalJson.
  */
 function isWellFormedReceipt(r) {
   if (!r || typeof r !== 'object' || Array.isArray(r)) return false;
   const keys = Object.keys(r).sort();
-  if (keys.length !== RECEIPT_FIELDS.length || keys.some((k, i) => k !== RECEIPT_FIELDS[i])) return false;
+  const hasIdentity = keys.length === FULL_RECEIPT_FIELDS.length;
+  const expected = hasIdentity ? FULL_RECEIPT_FIELDS : RECEIPT_FIELDS;
+  if (keys.length !== expected.length || keys.some((k, i) => k !== expected[i])) return false;
+  if (hasIdentity && !(isUser(r.issuer_user) && isUser(r.worker_user) && typeof r.is_self_verified === 'boolean')) {
+    return false;
+  }
   return (
     typeof r.key === 'string' &&
     r.key !== '' &&
@@ -131,14 +148,19 @@ export class TrustAuthority {
     this.publicKeyPem = this.publicKey.export({ type: 'spki', format: 'pem' });
   }
 
-  issueReceipt(mission, verifiedAt = Date.now()) {
+  /** issuerUser is the authenticated user who verifies, or null in open mode, where nobody is authenticated. */
+  issueReceipt(mission, issuerUser = null, verifiedAt = Date.now()) {
+    const workerUser = mission.workerUser ?? null;
     const claims = {
       key: mission.key,
       agent_id: normalizeAgentId(mission.workerAgent) || 'anonymous',
       verified_at: new Date(verifiedAt).toISOString(),
       filesReadCount: mission.filesReadCount,
       handoffCount: mission.handoffCount,
-      deliverable_hash: hashDeliverable(mission)
+      deliverable_hash: hashDeliverable(mission),
+      issuer_user: issuerUser,
+      worker_user: workerUser,
+      is_self_verified: issuerUser === null || issuerUser === workerUser
     };
     const signature = crypto.sign(null, Buffer.from(canonicalJson(claims), 'utf8'), this.privateKey);
     return { ...claims, signature: signature.toString('base64') };
@@ -155,7 +177,27 @@ export class TrustAuthority {
 }
 
 /**
- * Sibidi Trust Score (0-1000), a pure function of verified receipts.
+ * True only when two different authenticated users are on the receipt. An unknown worker does not qualify:
+ * otherwise an owner could do the work, leave out their token and pass for a third party.
+ */
+export function isThirdPartyVerified(receipt) {
+  return Boolean(receipt.issuer_user && receipt.worker_user && receipt.issuer_user !== receipt.worker_user);
+}
+
+/** What the receipts are worth to the score: an effective mission count and the average reads under the same weights. */
+export function weighReceipts(receipts) {
+  const total = (list) => list.reduce((sum, r) => sum + r.filesReadCount, 0);
+  const proven = receipts.filter(isThirdPartyVerified);
+  const unproven = receipts.filter((r) => !isThirdPartyVerified(r));
+  const unprovenCount = Math.min(unproven.length * UNPROVEN_WEIGHT, UNPROVEN_CAP);
+  const verifiedCount = proven.length + unprovenCount;
+  if (!verifiedCount) return { verifiedCount: 0, avgFilesRead: 0 };
+  const unprovenReads = unproven.length ? (total(unproven) / unproven.length) * unprovenCount : 0;
+  return { verifiedCount, avgFilesRead: (total(proven) + unprovenReads) / verifiedCount };
+}
+
+/**
+ * Sibidi Trust Score (0-1000), a pure function of verified receipts, fed by weighReceipts().
  *  - confidence n / (n + 10): one verified mission proves little, many prove a lot
  *  - efficiency: up to 20% of the score rewards reading fewer files per mission (zero-rescan)
  * Handoffs are reported but never penalized: checkpointing before a usage limit is intended use.
@@ -174,8 +216,12 @@ export function buildTrustProfile(agentId, allReceipts, publicKeyPem) {
   const avgFilesRead = verifiedCount ? sum('filesReadCount') / verifiedCount : 0;
   return {
     agent_id: agentId,
-    trust_score: computeTrustScore({ verifiedCount, avgFilesRead }),
+    trust_score: computeTrustScore(weighReceipts(receipts)),
     verified_count: verifiedCount,
+    third_party_verified_count: receipts.filter(isThirdPartyVerified).length,
+    self_verified_count: receipts.filter((r) => r.is_self_verified === true).length,
+    // Worker not authenticated, or a receipt from before identities were recorded: weighted like a self-verification.
+    unattributed_verified_count: receipts.filter((r) => !isThirdPartyVerified(r) && r.is_self_verified !== true).length,
     avg_files_read: Math.round(avgFilesRead * 100) / 100,
     handoff_count: sum('handoffCount'),
     public_key_pem: publicKeyPem,

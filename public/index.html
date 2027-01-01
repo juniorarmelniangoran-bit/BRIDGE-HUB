@@ -1,0 +1,926 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sibidi by Coris Labs — Universal MCP Mission-Key Gateway</title>
+  <style>
+    :root {
+      --bg: #F6F4EF;
+      --surface: #FFFFFF;
+      --surface-muted: #EFECE5;
+      --ink: #141416;
+      --ink-muted: #585652;
+      --border: #DFDAD0;
+      --border-strong: #C9C2B5;
+      --accent: #9A7432;
+      --accent-soft: #F4EFE4;
+      --band-bg: #0C0C0E;
+      --band-border: #232328;
+      --band-ink: #F5F4F0;
+      --band-muted: #9D9B95;
+      --ok: #1E7A4C;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --serif: Georgia, "Times New Roman", serif;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      height: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    body {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    header {
+      width: 100%;
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 20px 28px 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      color: var(--ink);
+    }
+
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 7px;
+      background: var(--band-bg);
+      color: #E7C986;
+      flex-shrink: 0;
+    }
+
+    .brand-name {
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+    }
+
+    .header-meta {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink-muted);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 5px 11px;
+      white-space: nowrap;
+    }
+
+    .pill-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ok);
+    }
+
+    main {
+      flex: 1 0 auto;
+      width: 100%;
+      max-width: 820px;
+      margin: 0 auto;
+      padding: 24px 24px 28px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      text-align: center;
+      gap: 20px;
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid #E5D7B8;
+      border-radius: 999px;
+      padding: 5px 13px;
+    }
+
+    h1 {
+      font-size: clamp(28px, 4.1vw, 44px);
+      line-height: 1.12;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      color: var(--ink);
+      max-width: 680px;
+    }
+
+    .subtitle {
+      font-size: clamp(14px, 1.55vw, 15.5px);
+      line-height: 1.55;
+      color: var(--ink-muted);
+      max-width: 620px;
+    }
+
+    .subtitle code {
+      font-family: var(--mono);
+      font-size: 0.92em;
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      padding: 1px 6px;
+      border-radius: 5px;
+      color: var(--ink);
+    }
+
+    .endpoint-card {
+      width: 100%;
+      max-width: 700px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      padding: 8px 8px 8px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      box-shadow: 0 2px 10px rgba(20, 20, 22, 0.04);
+    }
+
+    .endpoint-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex: 1;
+      text-align: left;
+    }
+
+    .endpoint-label {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 4px 8px;
+      border-radius: 6px;
+      flex-shrink: 0;
+    }
+
+    .endpoint-url {
+      font-family: var(--mono);
+      font-size: 13.5px;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      user-select: all;
+    }
+
+    .btn-primary {
+      background: var(--band-bg);
+      color: #FFFFFF;
+      border: 1px solid var(--band-bg);
+      border-radius: 9px;
+      padding: 9px 16px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: opacity 0.15s ease, transform 0.1s ease;
+    }
+
+    .btn-primary:hover {
+      opacity: 0.88;
+    }
+
+    .btn-primary:active {
+      transform: scale(0.98);
+    }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--ink);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.15s ease;
+    }
+
+    .btn-secondary:hover {
+      background: var(--surface-muted);
+    }
+
+    .config-box {
+      width: 100%;
+      max-width: 700px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+      text-align: left;
+    }
+
+    .config-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      background: var(--surface-muted);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+
+    .tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .tab-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--ink-muted);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .tab-btn:hover {
+      color: var(--ink);
+      background: rgba(20, 20, 22, 0.05);
+    }
+
+    .tab-btn.active {
+      background: var(--surface);
+      color: var(--ink);
+      border-color: var(--border-strong);
+    }
+
+    .config-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .token-input {
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 5px 9px;
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      background: var(--surface);
+      color: var(--ink);
+      width: 150px;
+    }
+
+    .token-input::placeholder {
+      color: #8A867E;
+    }
+
+    .code-wrap {
+      padding: 14px 16px;
+      background: #17171A;
+      color: #ECEAE4;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+      overflow-x: auto;
+      white-space: pre;
+    }
+
+    .lifecycle-box {
+      width: 100%;
+      max-width: 700px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .lifecycle-steps {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .step-btn {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 10px;
+      text-align: left;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+    }
+
+    .step-btn:hover {
+      border-color: var(--border-strong);
+    }
+
+    .step-btn.active {
+      border-color: var(--ink);
+      background: #FFFFFF;
+      box-shadow: 0 1px 6px rgba(20, 20, 22, 0.06);
+    }
+
+    .step-state {
+      display: block;
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      color: var(--accent);
+      margin-bottom: 3px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .step-tool {
+      display: block;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .step-detail {
+      font-size: 13px;
+      color: var(--ink-muted);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 14px;
+      text-align: left;
+      line-height: 1.45;
+    }
+
+    .step-detail strong {
+      color: var(--ink);
+    }
+
+    footer.bottom-band {
+      width: 100%;
+      background: var(--band-bg);
+      color: var(--band-ink);
+      border-top: 1px solid var(--band-border);
+      padding: 16px 28px;
+    }
+
+    .band-inner {
+      max-width: 1180px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .band-brand {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+
+    .band-title {
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      color: #FFFFFF;
+      white-space: nowrap;
+    }
+
+    .band-title span {
+      font-family: var(--serif);
+      font-weight: 400;
+      color: #E7C986;
+    }
+
+    .band-sub {
+      font-size: 11.5px;
+      color: var(--band-muted);
+      white-space: nowrap;
+    }
+
+    .band-facts {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+
+    .fact {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .fact-k {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--band-muted);
+      white-space: nowrap;
+    }
+
+    .fact-v {
+      font-size: 12px;
+      font-weight: 600;
+      color: #F5F4F0;
+      white-space: nowrap;
+    }
+
+    .band-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .band-link {
+      font-size: 12px;
+      font-weight: 500;
+      color: #D5D2CA;
+      text-decoration: none;
+      background: #19191D;
+      border: 1px solid #2D2D34;
+      border-radius: 7px;
+      padding: 6px 11px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .band-link:hover {
+      background: #25252C;
+      color: #FFFFFF;
+    }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(12, 12, 14, 0.56);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 50;
+    }
+
+    .modal-backdrop.open {
+      display: flex;
+    }
+
+    .modal-card {
+      width: 100%;
+      max-width: 520px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      padding: 22px 24px;
+      text-align: left;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
+    }
+
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 14px;
+    }
+
+    .modal-head h2 {
+      font-size: 16px;
+      font-weight: 700;
+    }
+
+    .modal-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      font-size: 13.5px;
+      line-height: 1.45;
+      color: var(--ink-muted);
+    }
+
+    .modal-list code {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: var(--surface-muted);
+      color: var(--ink);
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 84px;
+      left: 50%;
+      transform: translateX(-50%) translateY(10px);
+      background: var(--band-bg);
+      color: #FFFFFF;
+      border: 1px solid #2E2E36;
+      border-radius: 999px;
+      padding: 8px 16px;
+      font-size: 12.5px;
+      font-weight: 600;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.18s ease, transform 0.18s ease;
+      z-index: 60;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    @media (max-width: 980px) {
+      .band-inner {
+        flex-wrap: wrap;
+        justify-content: space-between;
+      }
+      .band-facts {
+        justify-content: flex-start;
+        gap: 14px;
+      }
+    }
+
+    @media (max-width: 720px) {
+      header {
+        padding: 16px 16px 0;
+      }
+      main {
+        padding: 20px 16px 24px;
+        gap: 16px;
+      }
+      .endpoint-card {
+        flex-direction: column;
+        align-items: stretch;
+        padding: 12px;
+      }
+      .btn-primary {
+        width: 100%;
+      }
+      .token-input {
+        width: 100%;
+      }
+      .config-controls {
+        width: 100%;
+        justify-content: space-between;
+      }
+      .lifecycle-steps {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      footer.bottom-band {
+        padding: 16px;
+      }
+      .band-sub {
+        white-space: normal;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 20V11a7 7 0 0 1 14 0v9" />
+          <circle cx="12" cy="11" r="2.2" />
+          <path d="M12 13.2V17" />
+        </svg>
+      </span>
+      <span class="brand-name">Sibidi</span>
+    </div>
+    <div class="header-meta">
+      <span class="pill"><span class="pill-dot"></span> MCP v2.2.0</span>
+      <span class="pill">100% Free &amp; Open</span>
+    </div>
+  </header>
+
+  <main>
+    <div class="eyebrow">Universal Agent Relay Protocol</div>
+    <h1>One key to hand work between AI agents.</h1>
+    <p class="subtitle">
+      Package a surgical mission into a single <code>sb_...</code> key. Cut token burn by 70–80% with zero-rescan file scopes, survive 5-hour limits with lossless checkpoints, and emit Ed25519 execution proofs.
+    </p>
+
+    <div class="endpoint-card">
+      <div class="endpoint-left">
+        <span class="endpoint-label">MCP URL</span>
+        <span class="endpoint-url" id="mcpUrlText">/mcp</span>
+      </div>
+      <button type="button" class="btn-primary" id="copyUrlBtn">Copy URL</button>
+    </div>
+
+    <section class="config-box" aria-label="Client configuration">
+      <div class="config-header">
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab-btn active" data-client="claude">Claude Code</button>
+          <button type="button" class="tab-btn" data-client="cursor">Cursor</button>
+          <button type="button" class="tab-btn" data-client="gemini">Gemini / Antigravity</button>
+          <button type="button" class="tab-btn" data-client="codex">Codex</button>
+        </div>
+        <div class="config-controls">
+          <input type="text" id="tokenInput" class="token-input" placeholder="Optional token..." aria-label="Optional access token" />
+          <button type="button" class="btn-secondary" id="copyConfigBtn">Copy Config</button>
+        </div>
+      </div>
+      <pre class="code-wrap" id="configCode"></pre>
+    </section>
+
+    <section class="lifecycle-box" aria-label="5-state mission lifecycle">
+      <div class="lifecycle-steps">
+        <button type="button" class="step-btn active" data-step="created">
+          <span class="step-state">01 · CREATED</span>
+          <span class="step-tool">create_key</span>
+        </button>
+        <button type="button" class="step-btn" data-step="claimed">
+          <span class="step-state">02 · CLAIMED</span>
+          <span class="step-tool">open_key</span>
+        </button>
+        <button type="button" class="step-btn" data-step="checkpointed">
+          <span class="step-state">03 · CHECKPOINT</span>
+          <span class="step-tool">checkpoint_key</span>
+        </button>
+        <button type="button" class="step-btn" data-step="delivered">
+          <span class="step-state">04 · DELIVERED</span>
+          <span class="step-tool">deliver</span>
+        </button>
+        <button type="button" class="step-btn" data-step="verified">
+          <span class="step-state">05 · VERIFIED</span>
+          <span class="step-tool">check_key</span>
+        </button>
+      </div>
+      <div class="step-detail" id="stepDetail"></div>
+    </section>
+  </main>
+
+  <footer class="bottom-band">
+    <div class="band-inner">
+      <div class="band-brand">
+        <div class="band-title">Sibidi <span>by Coris Labs</span></div>
+        <div class="band-sub">Universal MCP mission-key &amp; trust gateway</div>
+      </div>
+
+      <div class="band-facts">
+        <div class="fact">
+          <span class="fact-k">Token Savings</span>
+          <span class="fact-v">Zero-Rescan target_files[]</span>
+        </div>
+        <div class="fact">
+          <span class="fact-k">Continuity</span>
+          <span class="fact-v">Lossless 5h Handoffs</span>
+        </div>
+        <div class="fact">
+          <span class="fact-k">Trust Layer</span>
+          <span class="fact-v">Ed25519 Signed Receipts</span>
+        </div>
+        <div class="fact">
+          <span class="fact-k">Hosting</span>
+          <span class="fact-v">Free · Portable Docker / VPS</span>
+        </div>
+      </div>
+
+      <div class="band-actions">
+        <button type="button" class="band-link" id="openEndpointsBtn">Endpoints</button>
+        <a class="band-link" href="https://github.com/juniorarmelniangoran-bit/BRIDGE-HUB" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <div class="modal-backdrop" id="endpointsModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="modalTitle">Sibidi Server Endpoints</h2>
+        <button type="button" class="btn-secondary" id="closeModalBtn">Close</button>
+      </div>
+      <ul class="modal-list">
+        <li><code>POST /mcp</code> — Streamable HTTP MCP gateway (<code>create_key</code>, <code>open_key</code>, <code>checkpoint_key</code>, <code>deliver</code>, <code>check_key</code>).</li>
+        <li><code>GET /health</code> — Live service health check and version status.</li>
+        <li><code>GET /metrics</code> — Execution telemetry (<code>filesReadCount</code>, <code>handoffCount</code>, keys by state).</li>
+        <li><code>GET /v1/trust/:agent_id</code> — Deterministic 0–1000 Sibidi Trust Score &amp; Ed25519 signed Proof-of-Execution receipts.</li>
+        <li><code>POST /v1/trust/verify</code> — Cryptographic Ed25519 receipt verification.</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      const host = (typeof window !== 'undefined' && window.location && window.location.hostname) || '';
+      const isLiveHost =
+        typeof window !== 'undefined' &&
+        window.location &&
+        /^https?:$/.test(window.location.protocol) &&
+        host &&
+        host !== 'null' &&
+        host !== 'unused.url';
+
+      const mcpBaseUrl = isLiveHost ? window.location.origin + '/mcp' : '/mcp';
+
+      const mcpUrlText = document.getElementById('mcpUrlText');
+      const configCode = document.getElementById('configCode');
+      const tokenInput = document.getElementById('tokenInput');
+      const copyUrlBtn = document.getElementById('copyUrlBtn');
+      const copyConfigBtn = document.getElementById('copyConfigBtn');
+      const stepDetail = document.getElementById('stepDetail');
+      const toast = document.getElementById('toast');
+      const endpointsModal = document.getElementById('endpointsModal');
+      const openEndpointsBtn = document.getElementById('openEndpointsBtn');
+      const closeModalBtn = document.getElementById('closeModalBtn');
+
+      let activeClient = 'claude';
+      let toastTimer = null;
+
+      const STEPS = {
+        created: '<strong>create_key</strong> — Agent A defines mission, context, exact target_files[], deliverable, and optional verification_cmd. Returns a single sb_... key.',
+        claimed: '<strong>open_key</strong> — Agent B pastes the sb_... key and receives only the targeted file scope, skipping full repository scans.',
+        checkpointed: '<strong>checkpoint_key</strong> — Before hitting a 5-hour usage limit or switching models, Agent B freezes progress, modified files, and next steps.',
+        delivered: '<strong>deliver</strong> — Agent B submits the final summary and changed files with automatic telemetry (filesReadCount, handoffCount).',
+        verified: '<strong>check_key (mark_verified)</strong> — Agent A verifies completion, permanently seals the key, and emits an Ed25519 signed Proof-of-Execution receipt.'
+      };
+
+      function getMcpUrl() {
+        const tok = tokenInput.value.trim();
+        return tok ? mcpBaseUrl + '?token=' + encodeURIComponent(tok) : mcpBaseUrl;
+      }
+
+      function buildSnippet(client) {
+        const url = getMcpUrl();
+        if (client === 'claude') {
+          return 'claude mcp add --transport http sibidi "' + url + '"';
+        }
+        if (client === 'cursor') {
+          return JSON.stringify(
+            { mcpServers: { sibidi: { url: url } } },
+            null,
+            2
+          );
+        }
+        if (client === 'gemini') {
+          return JSON.stringify(
+            { mcpServers: { sibidi: { httpUrl: url } } },
+            null,
+            2
+          );
+        }
+        return '[mcp_servers.sibidi]\nurl = "' + url + '"';
+      }
+
+      function renderConfig() {
+        mcpUrlText.textContent = getMcpUrl();
+        configCode.textContent = buildSnippet(activeClient);
+      }
+
+      function showToast(msg) {
+        toast.textContent = msg;
+        toast.classList.add('show');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+          toast.classList.remove('show');
+        }, 1800);
+      }
+
+      function copyText(text, label) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(
+            function () { showToast(label); },
+            function () { fallbackCopy(text, label); }
+          );
+        } else {
+          fallbackCopy(text, label);
+        }
+      }
+
+      function fallbackCopy(text, label) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          document.execCommand('copy');
+          showToast(label);
+        } catch (e) {
+          showToast('Copy failed — select manually');
+        }
+        document.body.removeChild(ta);
+      }
+
+      document.querySelectorAll('.tab-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          document.querySelectorAll('.tab-btn').forEach(function (b) {
+            b.classList.remove('active');
+          });
+          btn.classList.add('active');
+          activeClient = btn.getAttribute('data-client');
+          renderConfig();
+        });
+      });
+
+      document.querySelectorAll('.step-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          document.querySelectorAll('.step-btn').forEach(function (b) {
+            b.classList.remove('active');
+          });
+          btn.classList.add('active');
+          const key = btn.getAttribute('data-step');
+          stepDetail.innerHTML = STEPS[key] || '';
+        });
+      });
+
+      tokenInput.addEventListener('input', renderConfig);
+
+      copyUrlBtn.addEventListener('click', function () {
+        copyText(getMcpUrl(), 'MCP URL copied');
+      });
+
+      copyConfigBtn.addEventListener('click', function () {
+        copyText(buildSnippet(activeClient), 'Config copied');
+      });
+
+      openEndpointsBtn.addEventListener('click', function () {
+        endpointsModal.classList.add('open');
+      });
+
+      closeModalBtn.addEventListener('click', function () {
+        endpointsModal.classList.remove('open');
+      });
+
+      endpointsModal.addEventListener('click', function (e) {
+        if (e.target === endpointsModal) {
+          endpointsModal.classList.remove('open');
+        }
+      });
+
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && endpointsModal.classList.contains('open')) {
+          endpointsModal.classList.remove('open');
+        }
+      });
+
+      stepDetail.innerHTML = STEPS.created;
+      renderConfig();
+    })();
+  </script>
+</body>
+</html>

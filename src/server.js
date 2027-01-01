@@ -9,6 +9,7 @@ import { attachWebSocketServer } from './ws.js';
 import { listDirFiles, readDirFile, writeDirFile, deleteDirFile, searchDirFiles } from './fs-ops.js';
 import { PersistentMissionStore, STATUS } from './store.js';
 import { TrustAuthority, buildTrustProfile, normalizeAgentId } from './trust.js';
+import { RateLimiter, clientAddress, numberSetting, rateLimitSettings } from './ratelimit.js';
 
 export const VERSION = '2.2.0';
 const PRODUCT = 'Sibidi by Coris Labs';
@@ -28,6 +29,10 @@ const MAX_LIST = 200;
 const MAX_CHECKPOINTS = 50;
 const WS_REGISTER_TIMEOUT_MS = 10_000;
 const WS_UNREGISTERED_MAX_BYTES = 64 * 1024;
+const MAX_TTL_MINUTES = 1440;
+const SPACE_GC_INTERVAL_MS = 5 * 60_000;
+const DISK_BLOCK_BYTES = 4096;
+const KEY_FOLDER = /^(sb|ab)_[\w-]{16}$/;
 
 function genKey(prefix = 'sb') {
   return `${prefix}_${crypto.randomBytes(12).toString('base64url')}`;
@@ -240,45 +245,28 @@ export const MCP_TOOLS = [
 
 const TOOL_NAMES = new Set(MCP_TOOLS.map((t) => t.name));
 
-// fs-ops.js and connectors already installed on user machines report errors in French.
-const ENGLISH_ERRORS = [
-  [/^Accès refusé hors du projet : /, 'Access denied outside the project: '],
-  [/^Accès refusé \(lien symbolique hors projet\) : /, 'Access denied (link leads outside the project): '],
-  [/^Fichier introuvable : /, 'File not found: '],
-  [/^Fichier trop volumineux \(> 2 Mo\)\.$/, 'File too large (> 2 MB).'],
-  [/^Contenu trop volumineux \(> 2 Mo\)\.$/, 'Content too large (> 2 MB).'],
-  [/^Impossible de supprimer la racine du projet\.$/, 'The project root cannot be deleted.'],
-  [/^Seuls les fichiers peuvent être supprimés : /, 'Only files can be deleted: '],
-  [/^Requête de recherche vide\.$/, 'The search query is empty.'],
-  [/^Méthode inconnue: /, 'Unknown method: '],
-  [/^Enregistrement refusé\.$/, 'Registration refused.'],
-  [/^Connexion fermée avant enregistrement /, 'Connection closed before registration '],
-  [/^Handshake WebSocket invalide\.$/, 'Invalid WebSocket handshake.'],
-  [/^WebSocket refusé /, 'WebSocket refused ']
-];
-
+/** Raw file system errors carry absolute paths of the host machine: keep the reason, drop the path. */
 export function toEnglishError(message) {
   const text = String(message);
-  // Raw file system errors carry absolute paths of the host machine: keep the reason, drop the path.
   const fsError = text.match(/^(E[A-Z]+): ([^,]+), /);
-  if (fsError) return `File system error (${fsError[1]}: ${fsError[2]}).`;
-  for (const [pattern, english] of ENGLISH_ERRORS) {
-    if (pattern.test(text)) return text.replace(pattern, english);
-  }
-  return text;
+  return fsError ? `File system error (${fsError[1]}: ${fsError[2]}).` : text;
 }
 
 class HttpError extends Error {
-  constructor(status, message, rpcCode = -32600) {
+  constructor(status, message, { rpcCode = -32600, headers = {} } = {}) {
     super(message);
     this.status = status;
     this.rpcCode = rpcCode;
+    this.headers = headers;
   }
 }
 
 function readJson(req, maxBytes) {
   return new Promise((resolve, reject) => {
-    const tooLarge = () => reject(new HttpError(413, `Request body too large (limit: ${maxBytes} bytes).`));
+    const tooLarge = () =>
+      reject(
+        new HttpError(413, `Request body too large (limit: ${maxBytes} bytes).`, { headers: { Connection: 'close' } })
+      );
     let chunks = [];
     let size = 0;
     let drainTimer = null;
@@ -297,11 +285,11 @@ function readJson(req, maxBytes) {
       clearTimeout(drainTimer);
       if (size > maxBytes) return tooLarge();
       const raw = Buffer.concat(chunks).toString('utf8').trim();
-      if (!raw) return reject(new HttpError(400, 'Empty request body: JSON expected.', -32700));
+      if (!raw) return reject(new HttpError(400, 'Empty request body: JSON expected.', { rpcCode: -32700 }));
       try {
         resolve(JSON.parse(raw));
       } catch {
-        reject(new HttpError(400, 'Invalid JSON.', -32700));
+        reject(new HttpError(400, 'Invalid JSON.', { rpcCode: -32700 }));
       }
     });
     req.on('error', reject);
@@ -311,7 +299,7 @@ function readJson(req, maxBytes) {
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, Mcp-Session-Id',
-  'Access-Control-Expose-Headers': 'Mcp-Session-Id',
+  'Access-Control-Expose-Headers': 'Mcp-Session-Id, Retry-After',
   'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS'
 };
 
@@ -416,6 +404,26 @@ function assertNoLinkEscape(rootDir, targetPath) {
   }
 }
 
+/** Files count in whole disk blocks, so a flood of tiny or empty files cannot slip under the quota. */
+function diskCost(bytes) {
+  return Math.max(1, Math.ceil(bytes / DISK_BLOCK_BYTES)) * DISK_BLOCK_BYTES;
+}
+
+function measureFolder(dir) {
+  let total = 0;
+  for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, item.name);
+    total += item.isFile() ? diskCost(fs.lstatSync(full).size) : DISK_BLOCK_BYTES;
+    if (item.isDirectory()) total += measureFolder(full);
+  }
+  return total;
+}
+
+async function listFolders(dir) {
+  const items = await fs.promises.readdir(dir, { withFileTypes: true });
+  return items.filter((item) => item.isDirectory()).map((item) => item.name);
+}
+
 export function startBridgeServer({
   port = Number(process.env.PORT) || 8787,
   host = process.env.HOST || undefined,
@@ -426,13 +434,21 @@ export function startBridgeServer({
   // Next to the state file, so both land on the same persistent volume (data/ by default, /data in Docker).
   trustKeyFile = stateFile ? path.join(path.dirname(stateFile), 'trust-keypair.json') : null,
   trustPrivateKey = process.env.SIBIDI_TRUST_PRIVATE_KEY || '',
-  publicDir = DEFAULT_PUBLIC_DIR
+  publicDir = DEFAULT_PUBLIC_DIR,
+  rateLimits = rateLimitSettings(),
+  trustedProxies = numberSetting('SIBIDI_TRUSTED_PROXIES', null),
+  // Per shared server space. Folders connected from a PC or VPS are the user's own disk and have no quota.
+  maxWorkspaceMb = numberSetting('SIBIDI_MAX_WORKSPACE_MB', 50),
+  // How long a shared folder outlives its key, for whoever still wants to copy the files off the server.
+  workspaceGraceMs = numberSetting('SIBIDI_WORKSPACE_GRACE_MINUTES', 60) * 60_000,
+  spaceGcIntervalMs = SPACE_GC_INTERVAL_MS
 } = {}) {
   const usersMap = parseUsersMap(usersRaw);
   fs.mkdirSync(workspacesRoot, { recursive: true });
   const authMode = usersMap.size > 0 ? 'users' : inviteCode ? 'invite' : 'open';
   const trust = new TrustAuthority({ keyFile: trustKeyFile, privateKey: trustPrivateKey });
   const store = new PersistentMissionStore(stateFile);
+  const limiter = new RateLimiter(rateLimits);
   const startedAt = Date.now();
 
   // Scores only count receipts this server can prove: edited or foreign-key receipts stay on disk but are ignored.
@@ -454,6 +470,34 @@ export function startBridgeServer({
       return clean === inviteCode ? 'shared' : null;
     }
     return 'default';
+  }
+
+  /** Who is calling, as far as a token proves it: nobody in open mode, where "default" stands for everyone. */
+  function authenticatedUser(token) {
+    return authMode === 'open' ? null : resolveOwner(token);
+  }
+
+  /** Every request counts against its IP address; a request with a user's token also counts against that user. */
+  function retryAfterSeconds(req, rule, { token = '', cost = 1 } = {}) {
+    // GET and POST are counted apart: a web page may trigger GETs, and must not use up an agent's calls.
+    const clients = [`${req.method} ip:${clientAddress(req, trustedProxies)}`];
+    // The invite code is shared by everyone, so it does not identify a user.
+    const user = authMode === 'users' ? resolveOwner(token) : null;
+    if (user) clients.push(`${req.method} user:${user}`);
+    const seconds = limiter.hit(rule, clients, cost);
+    // Kept in memory until the next save: writing to disk here would let a flood keep the disk busy.
+    if (seconds > 0) store.telemetry.rateLimitedCount += 1;
+    return seconds;
+  }
+
+  function assertWithinRate(req, rule, options) {
+    const seconds = retryAfterSeconds(req, rule, options);
+    if (seconds > 0) {
+      throw new HttpError(429, `Too many requests. Retry in ${seconds} seconds.`, {
+        rpcCode: -32000,
+        headers: { 'Retry-After': String(seconds) }
+      });
+    }
   }
 
   function getWorkspacesForOwner(owner) {
@@ -492,6 +536,84 @@ export function startBridgeServer({
     });
   }
 
+  // Disk use per shared space, measured once and then updated on each change: measuring a full one takes a second.
+  const spaceUsage = new Map();
+
+  function writeSharedFile(mission, { path: file, content }) {
+    const maxBytes = maxWorkspaceMb * 1024 * 1024;
+    if (!maxBytes) return writeDirFile(mission.localDir, file, content);
+    const target = path.resolve(mission.localDir, file);
+    const used = spaceUsage.get(mission.key) ?? measureFolder(mission.localDir);
+    const existing = fs.statSync(target, { throwIfNoEntry: false });
+    const fileDelta = diskCost(Buffer.byteLength(content)) - (existing?.isFile() ? diskCost(existing.size) : 0);
+    let newFolders = 0;
+    for (let dir = path.dirname(target); !fs.existsSync(dir); dir = path.dirname(dir)) newFolders += DISK_BLOCK_BYTES;
+    const added = newFolders + fileDelta;
+    if (added > 0 && used + added > maxBytes) {
+      throw new Error(
+        `Workspace storage quota exceeded (limit: ${maxWorkspaceMb} MB). Delete files you no longer need, or connect a folder with "sibidi connect".`
+      );
+    }
+    // A write that fails may still have created its folders.
+    spaceUsage.set(mission.key, used + newFolders);
+    const result = writeDirFile(mission.localDir, file, content);
+    spaceUsage.set(mission.key, used + added);
+    return result;
+  }
+
+  function deleteSharedFile(mission, { path: file }) {
+    const size = fs.statSync(path.resolve(mission.localDir, file), { throwIfNoEntry: false })?.size ?? 0;
+    const result = deleteDirFile(mission.localDir, file);
+    const used = spaceUsage.get(mission.key);
+    if (used !== undefined) spaceUsage.set(mission.key, used - diskCost(size));
+    return result;
+  }
+
+  /**
+   * Deletes shared folders whose key expired or was sealed. Only <workspacesRoot>/<owner>/<key> is ever
+   * considered, never a path read from the state file, and links are not followed.
+   */
+  async function removeRetiredSpaces() {
+    const now = Date.now();
+    const failed = new Set();
+    let removed = 0;
+    for (const owner of await listFolders(workspacesRoot)) {
+      for (const key of await listFolders(path.join(workspacesRoot, owner))) {
+        if (!KEY_FOLDER.test(key)) continue;
+        const folder = path.join(workspacesRoot, owner, key);
+        try {
+          let retiredAt = store.retiredAt(key);
+          if (retiredAt === undefined) {
+            // Another server sharing this directory may still use it: wait until any key must have expired.
+            retiredAt = (await fs.promises.stat(folder)).mtimeMs + MAX_TTL_MINUTES * 60_000;
+          }
+          if (retiredAt === null || now - retiredAt < workspaceGraceMs) continue;
+          await fs.promises.rm(folder, { recursive: true, force: true, maxRetries: 3 });
+          removed += 1;
+        } catch (err) {
+          failed.add(key);
+          console.error(`[Sibidi] Could not remove an expired shared folder (${err.code || 'unknown error'}); will retry.`);
+        }
+      }
+    }
+    for (const [key, expiredAt] of store.expiredSpaces) {
+      if (now - expiredAt >= workspaceGraceMs && !failed.has(key)) store.expiredSpaces.delete(key);
+    }
+    for (const key of spaceUsage.keys()) {
+      if (store.retiredAt(key) !== null) spaceUsage.delete(key);
+    }
+    if (removed > 0) console.log(`[Sibidi] Removed ${removed} shared folder(s) of expired or verified keys.`);
+  }
+
+  let spaceGc = null;
+  function startSpaceGc() {
+    if (spaceGc) return;
+    spaceGc = removeRetiredSpaces()
+      .catch((err) => console.error(`[Sibidi] Shared folder cleanup failed (${err.code || err.message}).`))
+      .finally(() => (spaceGc = null));
+  }
+  let spaceGcTimer = null;
+
   async function runWorkspaceOp(mission, method, params) {
     if (mission.remoteWorkspaceKey) {
       const remote = remoteWorkspaces.get(mission.remoteWorkspaceKey);
@@ -503,12 +625,12 @@ export function startBridgeServer({
       return callRemote(remote, method, params);
     }
     // The shared space lives in the temp folder by default, which the OS may clear between restarts.
-    fs.mkdirSync(mission.localDir, { recursive: true });
+    if (fs.mkdirSync(mission.localDir, { recursive: true })) spaceUsage.delete(mission.key);
     if (params.path !== undefined) assertNoLinkEscape(mission.localDir, params.path);
     if (method === 'list_files') return { entries: listDirFiles(mission.localDir, params.path) };
     if (method === 'read_file') return readDirFile(mission.localDir, params.path);
-    if (method === 'write_file') return writeDirFile(mission.localDir, params.path, params.content);
-    if (method === 'delete_file') return deleteDirFile(mission.localDir, params.path);
+    if (method === 'write_file') return writeSharedFile(mission, params);
+    if (method === 'delete_file') return deleteSharedFile(mission, params);
     if (method === 'search_files') return searchDirFiles(mission.localDir, params.query);
     throw new Error(`Unknown operation: ${method}`);
   }
@@ -528,7 +650,7 @@ export function startBridgeServer({
     const fromAgent = textArg(args, 'from_agent', { max: MAX_NAME }) || 'Lead agent';
 
     const key = genKey();
-    const ttl = Math.max(5, Math.min(1440, Number(args.ttl_minutes) || 180));
+    const ttl = Math.max(5, Math.min(MAX_TTL_MINUTES, Number(args.ttl_minutes) || 180));
     const ownerWorkspaces = getWorkspacesForOwner(owner);
     let remoteWorkspaceKey = null;
     let remoteWorkspaceName = null;
@@ -566,6 +688,7 @@ export function startBridgeServer({
       verificationCmd,
       fromAgent,
       workerAgent: null,
+      workerUser: null,
       remoteWorkspaceKey,
       remoteWorkspaceName,
       localDir,
@@ -667,7 +790,7 @@ export function startBridgeServer({
     });
   }
 
-  function deliver(mission, args) {
+  function deliver(mission, args, callerToken) {
     const summary = textArg(args, 'summary', { required: true });
     const agentName = textArg(args, 'agent_name', { max: MAX_NAME });
     if (mission.status === STATUS.CREATED) {
@@ -677,6 +800,8 @@ export function startBridgeServer({
     mission.status = STATUS.DELIVERED;
     mission.deliverySummary = summary;
     if (agentName) mission.workerAgent = agentName;
+    // Taken from the delivery itself: crediting whoever opened the key would let someone else deliver in their name.
+    mission.workerUser = authenticatedUser(callerToken);
     mission.deliveredAt = Date.now();
     store.save();
     return toolOk({
@@ -705,7 +830,7 @@ export function startBridgeServer({
         if (mission.status !== STATUS.DELIVERED) {
           return toolErr(`Cannot verify a key in state ${mission.status}. It must be DELIVERED first.`);
         }
-        const receipt = trust.issueReceipt(mission);
+        const receipt = trust.issueReceipt(mission, authenticatedUser(callerToken));
         mission.status = STATUS.VERIFIED;
         mission.verifiedAt = Date.parse(receipt.verified_at);
         store.receipts.push(receipt);
@@ -789,7 +914,7 @@ export function startBridgeServer({
       assertNotSealed(mission);
       if (name === 'open_key') return await openKey(mission, args);
       if (name === 'checkpoint_key') return checkpointKey(mission, args);
-      if (name === 'deliver') return deliver(mission, args);
+      if (name === 'deliver') return deliver(mission, args, callerToken);
 
       if (name === 'list_files') {
         const target = args.path ? pathArg(args.path) : '.';
@@ -855,11 +980,13 @@ export function startBridgeServer({
     const session = { id: req.headers['mcp-session-id'] || null };
     let result;
     try {
+      assertWithinRate(req, 'mcp', { token: callerToken });
       const payload = await readJson(req, MAX_MCP_BODY_BYTES);
       if (Array.isArray(payload)) {
         if (payload.length === 0 || payload.length > MAX_BATCH_CALLS) {
           throw new HttpError(400, `A JSON-RPC batch must contain 1 to ${MAX_BATCH_CALLS} requests.`);
         }
+        if (payload.length > 1) assertWithinRate(req, 'mcp', { token: callerToken, cost: payload.length - 1 });
         result = (await Promise.all(payload.map((rpc) => handleRpc(rpc, callerToken, session)))).filter(Boolean);
       } else {
         result = await handleRpc(payload, callerToken, session);
@@ -870,7 +997,7 @@ export function startBridgeServer({
         res,
         err.status,
         { jsonrpc: '2.0', id: null, error: { code: err.rpcCode, message: err.message } },
-        err.status === 413 ? { Connection: 'close' } : {}
+        err.headers
       );
     }
     if (!result || (Array.isArray(result) && result.length === 0)) {
@@ -886,12 +1013,7 @@ export function startBridgeServer({
       body = await readJson(req, MAX_VERIFY_BODY_BYTES);
     } catch (err) {
       if (!(err instanceof HttpError)) throw err;
-      return sendJson(
-        res,
-        err.status,
-        { valid: false, error: err.message },
-        err.status === 413 ? { Connection: 'close' } : {}
-      );
+      return sendJson(res, err.status, { valid: false, error: err.message }, err.headers);
     }
     if (!body?.receipt || typeof body.receipt !== 'object') {
       return sendJson(res, 400, { valid: false, error: 'Body must be { "receipt": { ... } }.' });
@@ -960,13 +1082,20 @@ export function startBridgeServer({
       });
     }
 
-    if (req.method === 'POST' && pathname === '/v1/trust/verify') return handleVerifyReceipt(req, res);
+    if (req.method === 'POST' && pathname === '/v1/trust/verify') {
+      assertWithinRate(req, 'verify');
+      return handleVerifyReceipt(req, res);
+    }
 
     const trustRoute = pathname.match(/^\/v1\/trust\/([^/]+)$/);
-    if (req.method === 'GET' && trustRoute) return handleTrustProfile(res, trustRoute[1]);
+    if (req.method === 'GET' && trustRoute) {
+      assertWithinRate(req, 'trust');
+      return handleTrustProfile(res, trustRoute[1]);
+    }
 
     if (pathname === '/mcp' || pathname === '/') {
       if (req.method === 'GET') {
+        if (pathname === '/mcp') assertWithinRate(req, 'mcp');
         const isBrowser = (req.headers.accept || '').includes('text/html');
         if (pathname === '/' && isBrowser && (await sendLandingPage(res))) return;
         return sendJson(res, 200, {
@@ -992,6 +1121,7 @@ export function startBridgeServer({
 
   const server = http.createServer((req, res) => {
     handleRequest(req, res).catch((err) => {
+      if (err instanceof HttpError) return sendJson(res, err.status, { error: err.message }, err.headers);
       // An aborted upload also lands here; there is nobody left to answer.
       if (req.destroyed && !req.complete) return;
       console.error(`[Sibidi] Request failed: ${err.message}`);
@@ -1004,9 +1134,14 @@ export function startBridgeServer({
   const upgrades = new EventEmitter();
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => {});
-    const refuse = (status) => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`, () => socket.destroy());
+    // Node keeps upgraded sockets half-open: without this, a client that vanished would linger as connected.
+    socket.on('end', () => socket.end());
+    const refuse = (status, header = '') =>
+      socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n${header}\r\n`, () => socket.destroy());
     if (!parseRequestUrl(req)) return refuse('400 Bad Request');
     if (authMode === 'open' && isDriveByRequest(req)) return refuse('403 Forbidden');
+    const seconds = retryAfterSeconds(req, 'ws');
+    if (seconds > 0) return refuse('429 Too Many Requests', `Retry-After: ${seconds}\r\n`);
     upgrades.emit('upgrade', req, socket, head);
   });
 
@@ -1088,16 +1223,20 @@ export function startBridgeServer({
   return new Promise((resolve, reject) => {
     server.on('error', reject);
     const onListen = () => {
+      startSpaceGc();
+      spaceGcTimer = setInterval(startSpaceGc, spaceGcIntervalMs);
+      if (spaceGcTimer.unref) spaceGcTimer.unref();
       resolve({
         server,
         port: server.address().port,
         authMode,
-        close: () =>
-          new Promise((done) => {
-            store.close();
-            for (const w of remoteWorkspaces.values()) w.ws.close(1000, 'shutdown');
-            server.close(() => done());
-          })
+        close: async () => {
+          clearInterval(spaceGcTimer);
+          limiter.close();
+          store.close();
+          for (const w of remoteWorkspaces.values()) w.ws.close(1000, 'shutdown');
+          await Promise.all([new Promise((done) => server.close(done)), spaceGc]);
+        }
       });
     };
     if (host) server.listen(port, host, onListen);

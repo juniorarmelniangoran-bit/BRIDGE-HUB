@@ -636,12 +636,15 @@ const tests = {
 };
 
 async function run() {
+  // Node exits with 0 when a pending promise can never settle, so a run that stops early must count as failed.
+  process.exitCode = 1;
   try {
     for (const [name, test] of Object.entries(tests)) {
       await test();
       console.log(`  ok - ${name}`);
     }
     console.log(`✅ E2E: ${Object.keys(tests).length} tests passed`);
+    process.exitCode = 0;
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5 });
   }
