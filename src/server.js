@@ -1,0 +1,1106 @@
+import http from 'node:http';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { fileURLToPath } from 'node:url';
+import { attachWebSocketServer } from './ws.js';
+import { listDirFiles, readDirFile, writeDirFile, deleteDirFile, searchDirFiles } from './fs-ops.js';
+import { PersistentMissionStore, STATUS } from './store.js';
+import { TrustAuthority, buildTrustProfile, normalizeAgentId } from './trust.js';
+
+export const VERSION = '2.2.0';
+const PRODUCT = 'Sibidi by Coris Labs';
+const PROTOCOL_VERSION = '2025-03-26';
+const DEFAULT_PUBLIC_DIR = fileURLToPath(new URL('../public', import.meta.url));
+
+// fs-ops accepts files up to 2 MB; JSON escaping can multiply that by three or more.
+const MAX_MCP_BODY_BYTES = 8 * 1024 * 1024;
+const MAX_VERIFY_BODY_BYTES = 64 * 1024;
+const MAX_BATCH_CALLS = 100;
+const OVERSIZED_DRAIN_MS = 1_000;
+const MAX_TEXT = 200_000;
+const MAX_SHORT_TEXT = 2_000;
+const MAX_NAME = 120;
+const MAX_PATH = 4_096;
+const MAX_LIST = 200;
+const MAX_CHECKPOINTS = 50;
+const WS_REGISTER_TIMEOUT_MS = 10_000;
+const WS_UNREGISTERED_MAX_BYTES = 64 * 1024;
+
+function genKey(prefix = 'sb') {
+  return `${prefix}_${crypto.randomBytes(12).toString('base64url')}`;
+}
+
+/**
+ * Throws on any malformed entry: skipping it would lock that user out, and skipping the only one would start
+ * the server in open mode. The message gives the position, never the text, which may be a token.
+ */
+export function parseUsersMap(raw = '') {
+  const map = new Map();
+  const text = String(raw || '').trim();
+  if (!text) return map;
+  const malformed = (where) =>
+    new Error(`BRIDGE_USERS (or --users) is malformed${where}. Expected name:token pairs separated by commas.`);
+  text.split(',').forEach((part, i) => {
+    const trimmed = part.trim();
+    if (!trimmed) return;
+    const idx = trimmed.indexOf(':');
+    const user = trimmed.slice(0, Math.max(idx, 0)).trim();
+    const token = trimmed.slice(idx + 1).trim();
+    if (!user || !token) throw malformed(` at entry ${i + 1}`);
+    map.set(token, user);
+  });
+  if (map.size === 0) throw malformed('');
+  return map;
+}
+
+const KEY_PROP = { type: 'string', description: 'Sibidi mission key (sb_..., legacy ab_... also accepted).' };
+
+export const MCP_TOOLS = [
+  {
+    name: 'create_key',
+    description:
+      'Sibidi by Coris Labs: package a complete mission into one key (sb_...) that another AI agent (Claude Code, Cursor, Gemini, Antigravity, Codex, Windsurf) can pick up. Set target_files so the other agent reads only those files instead of re-scanning the repository. Give the user only the returned key to paste into the other chat.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mission: {
+          type: 'string',
+          description: 'Complete description of what the other agent must do (goal, constraints, acceptance criteria).'
+        },
+        context: {
+          type: 'string',
+          description: 'Technical context already established (architecture, decisions made, stack).'
+        },
+        target_files: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Exact project-relative paths the mission needs. When set, open_key returns only this scope and skips the repository listing.'
+        },
+        deliverable: {
+          type: 'string',
+          description: 'The concrete result expected, used to confirm completion (e.g. "npm test passes with the new endpoint").'
+        },
+        model_hint: {
+          type: 'string',
+          description: 'Optional: model or agent best suited to this mission.'
+        },
+        verification_cmd: {
+          type: 'string',
+          description: 'Optional: command that checks the deliverable (e.g. "npm test"). Sibidi passes it along and never runs it.'
+        },
+        workspace: {
+          type: 'string',
+          description:
+            'Optional: name of a connected PC/VPS folder. If omitted, your only connected folder is used, or a shared server space is created.'
+        },
+        from_agent: { type: 'string', description: 'Your agent name (e.g. Gemini, Claude Code).' },
+        ttl_minutes: { type: 'number', description: 'Key lifetime in minutes, from 5 to 1440 (default: 180).' }
+      },
+      required: ['mission']
+    }
+  },
+  {
+    name: 'open_key',
+    description:
+      'IMPORTANT: as soon as the user pastes a key starting with "sb_" (or legacy "ab_") in the chat, even with no other text, call this tool IMMEDIATELY with that key. It claims the mission and returns its instructions, the file scope, and the latest checkpoint if another agent already started. Then do the work with read_file, write_file, search_files and delete_file, and call deliver when finished. To review a delivered mission use check_key instead: opening a delivered key reopens it for rework.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: KEY_PROP,
+        agent_name: {
+          type: 'string',
+          description: 'Your agent name (e.g. Antigravity, Gemini, Cursor). Verified work is credited to this name.'
+        }
+      },
+      required: ['key']
+    }
+  },
+  {
+    name: 'checkpoint_key',
+    description:
+      'Freeze your progress on a mission before you hit a usage limit, run out of context or switch models. Another agent can then open the same key and continue without losing anything.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: KEY_PROP,
+        agent_name: { type: 'string', description: 'Your agent name.' },
+        progress_summary: { type: 'string', description: 'What is done so far and every decision the next agent must know.' },
+        modified_files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Files you created or changed so far.'
+        },
+        next_steps: { type: 'string', description: 'What remains to be done, in order.' }
+      },
+      required: ['key', 'progress_summary']
+    }
+  },
+  {
+    name: 'list_files',
+    description:
+      'List the files of the project attached to a mission key. Not needed when open_key returned target_files.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: KEY_PROP,
+        path: { type: 'string', description: 'Relative subfolder (default: ".").' }
+      },
+      required: ['key']
+    }
+  },
+  {
+    name: 'read_file',
+    description: 'Read one file of the project attached to a mission key.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: KEY_PROP,
+        path: { type: 'string', description: 'Relative path of the file to read.' }
+      },
+      required: ['key', 'path']
+    }
+  },
+  {
+    name: 'write_file',
+    description: 'Create or overwrite one file of the project attached to a mission key.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: KEY_PROP,
+        path: { type: 'string', description: 'Relative path of the file to write.' },
+        content: { type: 'string', description: 'Full content of the file.' }
+      },
+      required: ['key', 'path', 'content']
+    }
+  },
+  {
+    name: 'search_files',
+    description: 'Search for text in the files of the project attached to a mission key.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: KEY_PROP,
+        query: { type: 'string', description: 'Text to search for.' }
+      },
+      required: ['key', 'query']
+    }
+  },
+  {
+    name: 'delete_file',
+    description: 'Delete one file of the project attached to a mission key.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: KEY_PROP,
+        path: { type: 'string', description: 'Relative path of the file to delete.' }
+      },
+      required: ['key', 'path']
+    }
+  },
+  {
+    name: 'deliver',
+    description:
+      'Call this once the mission is complete to submit your work and its summary. The key owner then reviews it with check_key.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: KEY_PROP,
+        summary: { type: 'string', description: 'Clear summary of what was done and how it was checked.' },
+        agent_name: { type: 'string', description: 'Your agent name.' }
+      },
+      required: ['key', 'summary']
+    }
+  },
+  {
+    name: 'check_key',
+    description:
+      'Check a mission key: lifecycle status (CREATED, CLAIMED, CHECKPOINTED, DELIVERED, VERIFIED), changed files, checkpoints and the delivery report. Once you have confirmed that a DELIVERED mission meets its deliverable, call it with mark_verified: true to issue a signed Proof-of-Execution receipt. Only the key owner can do this, and it permanently seals the key.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: KEY_PROP,
+        mark_verified: {
+          type: 'boolean',
+          description: 'Set to true to confirm a DELIVERED mission and move it to VERIFIED (default: false).'
+        }
+      },
+      required: ['key']
+    }
+  },
+  {
+    name: 'list_workspaces',
+    description: 'List your PC/VPS folders currently connected to this Sibidi server.',
+    inputSchema: { type: 'object', properties: {} }
+  }
+];
+
+const TOOL_NAMES = new Set(MCP_TOOLS.map((t) => t.name));
+
+// fs-ops.js and connectors already installed on user machines report errors in French.
+const ENGLISH_ERRORS = [
+  [/^Accès refusé hors du projet : /, 'Access denied outside the project: '],
+  [/^Accès refusé \(lien symbolique hors projet\) : /, 'Access denied (link leads outside the project): '],
+  [/^Fichier introuvable : /, 'File not found: '],
+  [/^Fichier trop volumineux \(> 2 Mo\)\.$/, 'File too large (> 2 MB).'],
+  [/^Contenu trop volumineux \(> 2 Mo\)\.$/, 'Content too large (> 2 MB).'],
+  [/^Impossible de supprimer la racine du projet\.$/, 'The project root cannot be deleted.'],
+  [/^Seuls les fichiers peuvent être supprimés : /, 'Only files can be deleted: '],
+  [/^Requête de recherche vide\.$/, 'The search query is empty.'],
+  [/^Méthode inconnue: /, 'Unknown method: '],
+  [/^Enregistrement refusé\.$/, 'Registration refused.'],
+  [/^Connexion fermée avant enregistrement /, 'Connection closed before registration '],
+  [/^Handshake WebSocket invalide\.$/, 'Invalid WebSocket handshake.'],
+  [/^WebSocket refusé /, 'WebSocket refused ']
+];
+
+export function toEnglishError(message) {
+  const text = String(message);
+  // Raw file system errors carry absolute paths of the host machine: keep the reason, drop the path.
+  const fsError = text.match(/^(E[A-Z]+): ([^,]+), /);
+  if (fsError) return `File system error (${fsError[1]}: ${fsError[2]}).`;
+  for (const [pattern, english] of ENGLISH_ERRORS) {
+    if (pattern.test(text)) return text.replace(pattern, english);
+  }
+  return text;
+}
+
+class HttpError extends Error {
+  constructor(status, message, rpcCode = -32600) {
+    super(message);
+    this.status = status;
+    this.rpcCode = rpcCode;
+  }
+}
+
+function readJson(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const tooLarge = () => reject(new HttpError(413, `Request body too large (limit: ${maxBytes} bytes).`));
+    let chunks = [];
+    let size = 0;
+    let drainTimer = null;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size <= maxBytes) {
+        chunks.push(c);
+      } else if (!drainTimer) {
+        // Discard the rest without buffering it. Answering mid-upload can reset the connection before
+        // the client reads the 413, so leave it a short, bounded time to finish sending.
+        chunks = [];
+        drainTimer = setTimeout(tooLarge, OVERSIZED_DRAIN_MS);
+      }
+    });
+    req.on('end', () => {
+      clearTimeout(drainTimer);
+      if (size > maxBytes) return tooLarge();
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) return reject(new HttpError(400, 'Empty request body: JSON expected.', -32700));
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new HttpError(400, 'Invalid JSON.', -32700));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, Mcp-Session-Id',
+  'Access-Control-Expose-Headers': 'Mcp-Session-Id',
+  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS'
+};
+
+function sendJson(res, status, data, extraHeaders = {}) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'X-Content-Type-Options': 'nosniff',
+    ...CORS_HEADERS,
+    ...extraHeaders
+  });
+  res.end(JSON.stringify(data));
+}
+
+/** The Host header is attacker-controlled and never needed, so it stays out of URL parsing. */
+function parseRequestUrl(req) {
+  try {
+    return new URL(req.url || '/', 'http://localhost');
+  } catch {
+    return null;
+  }
+}
+
+function isLoopbackUrl(value) {
+  try {
+    return ['localhost', '127.0.0.1', '[::1]'].includes(new URL(value).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** A website open in the user's browser trying to drive a Sibidi server running on their own machine. */
+function isDriveByRequest(req) {
+  const { origin, host } = req.headers;
+  return Boolean(origin) && isLoopbackUrl(`http://${host}`) && !isLoopbackUrl(origin);
+}
+
+function toolOk(data) {
+  return {
+    content: [{ type: 'text', text: typeof data === 'string' ? data : JSON.stringify(data, null, 2) }]
+  };
+}
+
+function toolErr(msg) {
+  return { isError: true, content: [{ type: 'text', text: msg }] };
+}
+
+function textArg(args, field, { max = MAX_TEXT, required = false } = {}) {
+  const value = args[field] ?? '';
+  if (typeof value !== 'string') throw new Error(`"${field}" must be a string.`);
+  const text = value.trim();
+  if (required && !text) throw new Error(`"${field}" is required.`);
+  if (text.length > max) throw new Error(`"${field}" is too long (limit: ${max} characters).`);
+  return text;
+}
+
+function pathArg(value, field = 'path') {
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`"${field}" is required.`);
+  if (value.includes('\0') || value.length > MAX_PATH) throw new Error(`"${field}" is not a valid path.`);
+  return value;
+}
+
+function listArg(args, field) {
+  const value = args[field] ?? [];
+  if (!Array.isArray(value) || value.some((v) => typeof v !== 'string')) {
+    throw new Error(`"${field}" must be an array of strings.`);
+  }
+  if (value.length > MAX_LIST) throw new Error(`"${field}" has too many entries (limit: ${MAX_LIST}).`);
+  return value;
+}
+
+function targetFilesArg(args) {
+  const files = listArg(args, 'target_files').map((entry) => {
+    const file = path.posix.normalize(pathArg(entry, 'target_files').trim().replace(/\\/g, '/'));
+    if (file === '.' || file === '..' || file.startsWith('../') || file.startsWith('/') || /^[a-z]:/i.test(file)) {
+      throw new Error(`"target_files" entries must be relative paths inside the project: ${entry}`);
+    }
+    return file;
+  });
+  return [...new Set(files)];
+}
+
+/**
+ * Second check for shared server spaces, on top of resolveSafePath in fs-ops: a new file created through
+ * a linked folder ("link/new.txt"), or a write to a dangling link, must not land outside the project.
+ */
+function assertNoLinkEscape(rootDir, targetPath) {
+  const root = fs.realpathSync(rootDir);
+  let probe = path.resolve(root, targetPath);
+  while (!fs.lstatSync(probe, { throwIfNoEntry: false })) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  let rel = '..';
+  try {
+    rel = path.relative(root, fs.realpathSync(probe));
+  } catch {
+    // Dangling link: its destination cannot be checked, so treat it as outside.
+  }
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`Access denied outside the project: ${targetPath}`);
+  }
+}
+
+export function startBridgeServer({
+  port = Number(process.env.PORT) || 8787,
+  host = process.env.HOST || undefined,
+  inviteCode = process.env.BRIDGE_INVITE_CODE || '',
+  usersRaw = process.env.BRIDGE_USERS || '',
+  stateFile = process.env.STATE_FILE || path.resolve('data/state.json'),
+  workspacesRoot = process.env.WORKSPACES_DIR || path.join(os.tmpdir(), 'sibidi-workspaces'),
+  // Next to the state file, so both land on the same persistent volume (data/ by default, /data in Docker).
+  trustKeyFile = stateFile ? path.join(path.dirname(stateFile), 'trust-keypair.json') : null,
+  trustPrivateKey = process.env.SIBIDI_TRUST_PRIVATE_KEY || '',
+  publicDir = DEFAULT_PUBLIC_DIR
+} = {}) {
+  const usersMap = parseUsersMap(usersRaw);
+  fs.mkdirSync(workspacesRoot, { recursive: true });
+  const authMode = usersMap.size > 0 ? 'users' : inviteCode ? 'invite' : 'open';
+  const trust = new TrustAuthority({ keyFile: trustKeyFile, privateKey: trustPrivateKey });
+  const store = new PersistentMissionStore(stateFile);
+  const startedAt = Date.now();
+
+  // Scores only count receipts this server can prove: edited or foreign-key receipts stay on disk but are ignored.
+  const provenReceipts = store.receipts.filter((r) => trust.verifyReceipt(r));
+  if (provenReceipts.length < store.receipts.length) {
+    console.error(
+      `[Sibidi] ${store.receipts.length - provenReceipts.length} stored receipt(s) do not match the current trust key and are ignored.`
+    );
+  }
+
+  const remoteWorkspaces = new Map();
+
+  function resolveOwner(token) {
+    const clean = String(token || '').trim();
+    if (authMode === 'users') {
+      return usersMap.get(clean) || null;
+    }
+    if (authMode === 'invite') {
+      return clean === inviteCode ? 'shared' : null;
+    }
+    return 'default';
+  }
+
+  function getWorkspacesForOwner(owner) {
+    const list = [];
+    for (const w of remoteWorkspaces.values()) {
+      if (w.owner === owner && w.ws && w.ws.readyState === 1) {
+        list.push(w);
+      }
+    }
+    return list;
+  }
+
+  function callRemote(workspace, method, params) {
+    return new Promise((resolve, reject) => {
+      if (!workspace.ws || workspace.ws.readyState !== 1) {
+        return reject(new Error(`The remote folder "${workspace.name}" is disconnected.`));
+      }
+      const id = genKey('rpc');
+      const timer = setTimeout(() => {
+        workspace.pendingRpc.delete(id);
+        reject(new Error(`Timed out on "${method}" (${workspace.name}).`));
+      }, 30_000);
+
+      workspace.pendingRpc.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        }
+      });
+
+      workspace.ws.sendJSON({ type: 'rpc_request', id, method, params });
+    });
+  }
+
+  async function runWorkspaceOp(mission, method, params) {
+    if (mission.remoteWorkspaceKey) {
+      const remote = remoteWorkspaces.get(mission.remoteWorkspaceKey);
+      if (!remote || remote.ws.readyState !== 1) {
+        throw new Error(
+          `The remote folder "${mission.remoteWorkspaceName}" is temporarily disconnected (it reconnects automatically).`
+        );
+      }
+      return callRemote(remote, method, params);
+    }
+    // The shared space lives in the temp folder by default, which the OS may clear between restarts.
+    fs.mkdirSync(mission.localDir, { recursive: true });
+    if (params.path !== undefined) assertNoLinkEscape(mission.localDir, params.path);
+    if (method === 'list_files') return { entries: listDirFiles(mission.localDir, params.path) };
+    if (method === 'read_file') return readDirFile(mission.localDir, params.path);
+    if (method === 'write_file') return writeDirFile(mission.localDir, params.path, params.content);
+    if (method === 'delete_file') return deleteDirFile(mission.localDir, params.path);
+    if (method === 'search_files') return searchDirFiles(mission.localDir, params.query);
+    throw new Error(`Unknown operation: ${method}`);
+  }
+
+  function createKey(args, callerToken) {
+    const owner = resolveOwner(callerToken);
+    if (!owner) {
+      return toolErr('Access denied: a valid token is required to create a key (?token=... in the MCP URL, or an Authorization header).');
+    }
+
+    const mission = textArg(args, 'mission', { required: true });
+    const context = textArg(args, 'context');
+    const targetFiles = targetFilesArg(args);
+    const deliverable = textArg(args, 'deliverable');
+    const modelHint = textArg(args, 'model_hint', { max: MAX_NAME }) || null;
+    const verificationCmd = textArg(args, 'verification_cmd', { max: MAX_SHORT_TEXT }) || null;
+    const fromAgent = textArg(args, 'from_agent', { max: MAX_NAME }) || 'Lead agent';
+
+    const key = genKey();
+    const ttl = Math.max(5, Math.min(1440, Number(args.ttl_minutes) || 180));
+    const ownerWorkspaces = getWorkspacesForOwner(owner);
+    let remoteWorkspaceKey = null;
+    let remoteWorkspaceName = null;
+    let localDir = null;
+
+    if (args.workspace) {
+      const match = ownerWorkspaces.find((w) => w.name === args.workspace);
+      if (!match) {
+        return toolErr(
+          `Connected folder "${args.workspace}" not found for "${owner}". Available: ${
+            ownerWorkspaces.map((w) => w.name).join(', ') || 'none'
+          }`
+        );
+      }
+      remoteWorkspaceKey = `${owner}:${match.name}`;
+      remoteWorkspaceName = match.name;
+    } else if (ownerWorkspaces.length === 1) {
+      remoteWorkspaceKey = `${owner}:${ownerWorkspaces[0].name}`;
+      remoteWorkspaceName = ownerWorkspaces[0].name;
+    } else {
+      const dir = path.join(workspacesRoot, owner, key);
+      fs.mkdirSync(dir, { recursive: true });
+      localDir = fs.realpathSync(dir);
+    }
+
+    store.telemetry.keysCreated += 1;
+    store.set(key, {
+      key,
+      owner,
+      mission,
+      context,
+      targetFiles,
+      deliverable,
+      modelHint,
+      verificationCmd,
+      fromAgent,
+      workerAgent: null,
+      remoteWorkspaceKey,
+      remoteWorkspaceName,
+      localDir,
+      status: STATUS.CREATED,
+      changedFiles: [],
+      checkpoints: [],
+      filesReadCount: 0,
+      handoffCount: 0,
+      deliverySummary: null,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + ttl * 60_000
+    });
+
+    return toolOk({
+      key,
+      owner,
+      status: STATUS.CREATED,
+      workspace: remoteWorkspaceName || 'shared-server-space',
+      target_files: targetFiles,
+      expires_in_minutes: ttl,
+      instruction: `Give the user ONLY this key to paste into the other chat: ${key}`
+    });
+  }
+
+  async function openKey(mission, args) {
+    const agentName = textArg(args, 'agent_name', { max: MAX_NAME }) || 'Anonymous';
+    const scoped = mission.targetFiles.length > 0;
+    const files = scoped
+      ? mission.targetFiles.map((file) => ({ path: file, type: 'file' }))
+      : (await runWorkspaceOp(mission, 'list_files', { path: '.' })).entries;
+
+    // The listing above may have waited on a remote folder: never pull a key back out of its final state.
+    assertNotSealed(mission);
+    mission.status = STATUS.CLAIMED;
+    mission.workerAgent = agentName;
+    store.save();
+
+    const checkpoint = mission.checkpoints.at(-1) || null;
+    const steps = [];
+    if (checkpoint) steps.push('Another agent already started: continue from "checkpoint" and do not redo finished work.');
+    steps.push(
+      scoped
+        ? 'Read only the files listed in target_files; do not scan the rest of the repository unless the mission cannot be done without it.'
+        : 'Use read_file and search_files to find what you need.'
+    );
+    steps.push('Do the work with read_file, write_file, search_files and delete_file using this same key.');
+    if (mission.verificationCmd) steps.push('Check your work with verification_cmd if you are able to run commands.');
+    steps.push(
+      'Call deliver(key, summary) when finished, or checkpoint_key(key, progress_summary, next_steps) before you hit a usage limit.'
+    );
+
+    return toolOk({
+      key: mission.key,
+      status: mission.status,
+      from_agent: mission.fromAgent,
+      workspace: mission.remoteWorkspaceName || 'shared-server-space',
+      mission: mission.mission,
+      context: mission.context,
+      deliverable: mission.deliverable,
+      target_files: mission.targetFiles,
+      model_hint: mission.modelHint,
+      verification_cmd: mission.verificationCmd,
+      files,
+      changed_files: mission.changedFiles,
+      handoffCount: mission.handoffCount,
+      checkpoint,
+      next_step: steps.join(' ')
+    });
+  }
+
+  function checkpointKey(mission, args) {
+    const progressSummary = textArg(args, 'progress_summary', { required: true });
+    const agentName = textArg(args, 'agent_name', { max: MAX_NAME });
+    const nextSteps = Array.isArray(args.next_steps) ? listArg(args, 'next_steps') : textArg(args, 'next_steps');
+    const modifiedFiles = listArg(args, 'modified_files');
+    if (mission.status !== STATUS.CLAIMED && mission.status !== STATUS.CHECKPOINTED) {
+      return toolErr(`Cannot checkpoint a key in state ${mission.status}. Claim it first with open_key.`);
+    }
+
+    if (agentName) mission.workerAgent = agentName;
+    mission.checkpoints.push({
+      agent_name: mission.workerAgent,
+      progress_summary: progressSummary,
+      modified_files: modifiedFiles,
+      next_steps: nextSteps,
+      created_at: new Date().toISOString()
+    });
+    mission.checkpoints = mission.checkpoints.slice(-MAX_CHECKPOINTS);
+    mission.status = STATUS.CHECKPOINTED;
+    mission.handoffCount += 1;
+    store.telemetry.handoffCount += 1;
+    store.save();
+    return toolOk({
+      checkpointed: true,
+      key: mission.key,
+      status: mission.status,
+      handoffCount: mission.handoffCount,
+      instruction: `Progress saved. Give the user ONLY this key so another agent can continue: ${mission.key}`
+    });
+  }
+
+  function deliver(mission, args) {
+    const summary = textArg(args, 'summary', { required: true });
+    const agentName = textArg(args, 'agent_name', { max: MAX_NAME });
+    if (mission.status === STATUS.CREATED) {
+      return toolErr('Cannot deliver a key that nobody has claimed. Call open_key first.');
+    }
+    if (mission.status !== STATUS.DELIVERED) store.telemetry.keysDelivered += 1;
+    mission.status = STATUS.DELIVERED;
+    mission.deliverySummary = summary;
+    if (agentName) mission.workerAgent = agentName;
+    mission.deliveredAt = Date.now();
+    store.save();
+    return toolOk({
+      delivered: true,
+      key: mission.key,
+      status: mission.status,
+      changedFiles: mission.changedFiles,
+      filesReadCount: mission.filesReadCount,
+      handoffCount: mission.handoffCount,
+      summary: mission.deliverySummary
+    });
+  }
+
+  function checkKey(mission, args, callerToken) {
+    const markVerified = args.mark_verified ?? false;
+    if (typeof markVerified !== 'boolean') return toolErr('"mark_verified" must be true or false.');
+    const isOwner = resolveOwner(callerToken) === mission.owner;
+    const wasSealed = mission.status === STATUS.VERIFIED;
+
+    if (markVerified) {
+      // The key alone is not enough: the worker holds it too, and would be certifying its own work.
+      if (!isOwner) {
+        return toolErr('Access denied: only the owner of this key can mark it as verified. Use the MCP URL (token) that created it.');
+      }
+      if (!wasSealed) {
+        if (mission.status !== STATUS.DELIVERED) {
+          return toolErr(`Cannot verify a key in state ${mission.status}. It must be DELIVERED first.`);
+        }
+        const receipt = trust.issueReceipt(mission);
+        mission.status = STATUS.VERIFIED;
+        mission.verifiedAt = Date.parse(receipt.verified_at);
+        store.receipts.push(receipt);
+        provenReceipts.push(receipt);
+        store.telemetry.keysVerified += 1;
+      }
+      store.save();
+    }
+
+    const view = {
+      key: mission.key,
+      status: mission.status,
+      workerAgent: mission.workerAgent,
+      filesReadCount: mission.filesReadCount,
+      handoffCount: mission.handoffCount
+    };
+    if (mission.status === STATUS.VERIFIED) {
+      view.receipt = store.findReceipt(mission.key);
+      // The public receipt contains the key, so from now on holding the key proves nothing.
+      if (wasSealed && (authMode === 'open' || !isOwner)) {
+        view.note = 'This key is sealed. Mission details are only shown to its authenticated owner.';
+        return toolOk(view);
+      }
+    }
+    return toolOk({
+      ...view,
+      owner: mission.owner,
+      fromAgent: mission.fromAgent,
+      mission: mission.mission,
+      targetFiles: mission.targetFiles,
+      deliverable: mission.deliverable,
+      modelHint: mission.modelHint,
+      verificationCmd: mission.verificationCmd,
+      changedFiles: mission.changedFiles,
+      checkpoints: mission.checkpoints,
+      deliverySummary: mission.deliverySummary
+    });
+  }
+
+  function assertNotSealed(mission) {
+    if (mission.status === STATUS.VERIFIED) {
+      throw new Error('this key is VERIFIED and permanently sealed. Create a new key for further work.');
+    }
+  }
+
+  /** What the owner verifies must be what was delivered. */
+  function assertEditable(mission) {
+    if (mission.status === STATUS.DELIVERED) {
+      throw new Error('this mission is already DELIVERED. Call open_key to reopen it before changing files.');
+    }
+  }
+
+  function recordChange(mission, entry) {
+    if (mission.changedFiles.includes(entry)) return;
+    mission.changedFiles.push(entry);
+    store.save();
+  }
+
+  async function executeTool(name, rawArgs, callerToken = '') {
+    if (!TOOL_NAMES.has(name)) return toolErr(`Unknown tool: ${name}`);
+    const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+    try {
+      if (name === 'list_workspaces') {
+        const owner = resolveOwner(callerToken);
+        if (!owner) {
+          return toolErr('Access denied: invalid or missing token (?token=... in the MCP URL, or an Authorization header).');
+        }
+        return toolOk({
+          owner,
+          connectedWorkspaces: getWorkspacesForOwner(owner).map((w) => w.name)
+        });
+      }
+      if (name === 'create_key') return createKey(args, callerToken);
+
+      const mission = store.getValid(args.key);
+      if (!mission) {
+        return toolErr('Key not found or expired. Ask the other agent for a new sb_... key.');
+      }
+      if (name === 'check_key') return checkKey(mission, args, callerToken);
+
+      assertNotSealed(mission);
+      if (name === 'open_key') return await openKey(mission, args);
+      if (name === 'checkpoint_key') return checkpointKey(mission, args);
+      if (name === 'deliver') return deliver(mission, args);
+
+      if (name === 'list_files') {
+        const target = args.path ? pathArg(args.path) : '.';
+        return toolOk(await runWorkspaceOp(mission, 'list_files', { path: target }));
+      }
+      if (name === 'search_files') {
+        const query = textArg(args, 'query', { max: MAX_SHORT_TEXT, required: true });
+        return toolOk(await runWorkspaceOp(mission, 'search_files', { query }));
+      }
+
+      const target = pathArg(args.path);
+      if (name === 'read_file') {
+        // Reads made while preparing or reviewing a mission are not the worker's token cost.
+        const isWork = mission.status === STATUS.CLAIMED || mission.status === STATUS.CHECKPOINTED;
+        const res = await runWorkspaceOp(mission, 'read_file', { path: target });
+        if (isWork) {
+          mission.filesReadCount += 1;
+          store.telemetry.filesReadCount += 1;
+          store.save();
+        }
+        return toolOk(res);
+      }
+
+      assertEditable(mission);
+      if (name === 'write_file') {
+        // Without this check a forgotten argument would silently empty an existing file.
+        if (typeof args.content !== 'string') return toolErr('"content" is required and must be a string.');
+        const res = await runWorkspaceOp(mission, 'write_file', { path: target, content: args.content });
+        recordChange(mission, res.path);
+        return toolOk(res);
+      }
+      const res = await runWorkspaceOp(mission, 'delete_file', { path: target });
+      recordChange(mission, `deleted:${res.deleted}`);
+      return toolOk(res);
+    } catch (err) {
+      return toolErr(`Error (${name}): ${toEnglishError(err.message)}`);
+    }
+  }
+
+  async function handleRpc(rpc, callerToken, session) {
+    if (!rpc || rpc.jsonrpc !== '2.0' || !rpc.method) {
+      return { jsonrpc: '2.0', id: rpc?.id ?? null, error: { code: -32600, message: 'Invalid JSON-RPC request.' } };
+    }
+    if (rpc.id === undefined) return null;
+    const reply = (result) => ({ jsonrpc: '2.0', id: rpc.id, result });
+    if (rpc.method === 'initialize') {
+      session.id = session.id || crypto.randomUUID();
+      return reply({
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: 'Sibidi', version: VERSION }
+      });
+    }
+    if (rpc.method === 'ping') return reply({});
+    if (rpc.method === 'tools/list') return reply({ tools: MCP_TOOLS });
+    if (rpc.method === 'tools/call') return reply(await executeTool(rpc.params?.name, rpc.params?.arguments, callerToken));
+    return { jsonrpc: '2.0', id: rpc.id, error: { code: -32601, message: `Unknown method: ${rpc.method}` } };
+  }
+
+  async function handleMcpPost(req, res, url) {
+    const callerToken =
+      url.searchParams.get('token') || (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim() || '';
+    const session = { id: req.headers['mcp-session-id'] || null };
+    let result;
+    try {
+      const payload = await readJson(req, MAX_MCP_BODY_BYTES);
+      if (Array.isArray(payload)) {
+        if (payload.length === 0 || payload.length > MAX_BATCH_CALLS) {
+          throw new HttpError(400, `A JSON-RPC batch must contain 1 to ${MAX_BATCH_CALLS} requests.`);
+        }
+        result = (await Promise.all(payload.map((rpc) => handleRpc(rpc, callerToken, session)))).filter(Boolean);
+      } else {
+        result = await handleRpc(payload, callerToken, session);
+      }
+    } catch (err) {
+      if (!(err instanceof HttpError)) throw err;
+      return sendJson(
+        res,
+        err.status,
+        { jsonrpc: '2.0', id: null, error: { code: err.rpcCode, message: err.message } },
+        err.status === 413 ? { Connection: 'close' } : {}
+      );
+    }
+    if (!result || (Array.isArray(result) && result.length === 0)) {
+      res.writeHead(202, CORS_HEADERS);
+      return res.end();
+    }
+    return sendJson(res, 200, result, session.id ? { 'Mcp-Session-Id': session.id } : {});
+  }
+
+  async function handleVerifyReceipt(req, res) {
+    let body;
+    try {
+      body = await readJson(req, MAX_VERIFY_BODY_BYTES);
+    } catch (err) {
+      if (!(err instanceof HttpError)) throw err;
+      return sendJson(
+        res,
+        err.status,
+        { valid: false, error: err.message },
+        err.status === 413 ? { Connection: 'close' } : {}
+      );
+    }
+    if (!body?.receipt || typeof body.receipt !== 'object') {
+      return sendJson(res, 400, { valid: false, error: 'Body must be { "receipt": { ... } }.' });
+    }
+    return sendJson(res, 200, { valid: trust.verifyReceipt(body.receipt) });
+  }
+
+  function handleTrustProfile(res, rawAgentId) {
+    let agentId = '';
+    try {
+      agentId = normalizeAgentId(decodeURIComponent(rawAgentId));
+    } catch {
+      // Malformed percent-encoding: reported below as an invalid id.
+    }
+    if (!agentId) return sendJson(res, 400, { error: 'Invalid agent_id.' });
+    return sendJson(res, 200, buildTrustProfile(agentId, provenReceipts, trust.publicKeyPem));
+  }
+
+  async function sendLandingPage(res) {
+    let html;
+    try {
+      html = await fs.promises.readFile(path.join(publicDir, 'index.html'));
+    } catch {
+      return false;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      'X-Content-Type-Options': 'nosniff'
+    });
+    res.end(html);
+    return true;
+  }
+
+  async function handleRequest(req, res) {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, CORS_HEADERS);
+      return res.end();
+    }
+
+    const url = parseRequestUrl(req);
+    if (!url) return sendJson(res, 400, { error: 'Invalid URL.' });
+    const { pathname } = url;
+
+    if (req.method === 'GET' && pathname === '/health') {
+      return sendJson(res, 200, {
+        status: 'ok',
+        service: 'sibidi',
+        version: VERSION,
+        authMode,
+        activeKeys: store.size,
+        connectedWorkspaces: remoteWorkspaces.size
+      });
+    }
+
+    if (req.method === 'GET' && pathname === '/metrics') {
+      return sendJson(res, 200, {
+        service: 'sibidi',
+        version: VERSION,
+        uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
+        activeKeys: store.size,
+        keysByStatus: store.countByStatus(),
+        ...store.telemetry,
+        receiptsIssued: provenReceipts.length,
+        connectedWorkspaces: remoteWorkspaces.size
+      });
+    }
+
+    if (req.method === 'POST' && pathname === '/v1/trust/verify') return handleVerifyReceipt(req, res);
+
+    const trustRoute = pathname.match(/^\/v1\/trust\/([^/]+)$/);
+    if (req.method === 'GET' && trustRoute) return handleTrustProfile(res, trustRoute[1]);
+
+    if (pathname === '/mcp' || pathname === '/') {
+      if (req.method === 'GET') {
+        const isBrowser = (req.headers.accept || '').includes('text/html');
+        if (pathname === '/' && isBrowser && (await sendLandingPage(res))) return;
+        return sendJson(res, 200, {
+          name: PRODUCT,
+          version: VERSION,
+          transport: 'streamable-http',
+          endpoint: '/mcp',
+          authMode
+        });
+      }
+      if (authMode === 'open' && isDriveByRequest(req)) {
+        return sendJson(res, 403, { error: 'Cross-site browser requests to a local Sibidi server are not allowed.' });
+      }
+      if (req.method === 'DELETE') {
+        res.writeHead(204, CORS_HEADERS);
+        return res.end();
+      }
+      if (req.method === 'POST') return handleMcpPost(req, res, url);
+    }
+
+    return sendJson(res, 404, { error: 'Not found' });
+  }
+
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res).catch((err) => {
+      // An aborted upload also lands here; there is nobody left to answer.
+      if (req.destroyed && !req.complete) return;
+      console.error(`[Sibidi] Request failed: ${err.message}`);
+      if (res.headersSent) res.destroy();
+      else sendJson(res, 500, { error: 'Internal server error.' });
+    });
+  });
+
+  // ws.js parses the raw URL without a guard, so a malformed upgrade is refused before reaching it.
+  const upgrades = new EventEmitter();
+  server.on('upgrade', (req, socket, head) => {
+    socket.on('error', () => {});
+    const refuse = (status) => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`, () => socket.destroy());
+    if (!parseRequestUrl(req)) return refuse('400 Bad Request');
+    if (authMode === 'open' && isDriveByRequest(req)) return refuse('403 Forbidden');
+    upgrades.emit('upgrade', req, socket, head);
+  });
+
+  attachWebSocketServer(upgrades, {
+    pathPrefix: '/ws/host',
+    onConnection: (ws) => {
+      let registeredKey = null;
+      // Without a listener, a client dropping its connection abruptly would crash the whole process.
+      ws.on('error', () => {});
+
+      // A socket that has not authenticated yet may neither linger nor fill the memory.
+      const registerTimer = setTimeout(() => ws.socket.destroy(), WS_REGISTER_TIMEOUT_MS);
+      if (registerTimer.unref) registerTimer.unref();
+      let unregisteredBytes = 0;
+      const limitUnregistered = (chunk) => {
+        unregisteredBytes += chunk.length;
+        if (!registeredKey && unregisteredBytes > WS_UNREGISTERED_MAX_BYTES) ws.socket.destroy();
+      };
+      ws.socket.on('data', limitUnregistered);
+
+      const hb = setInterval(() => {
+        if (ws.readyState === 1) ws.ping('hb');
+      }, 25_000);
+      if (hb.unref) hb.unref();
+
+      ws.on('message', (raw) => {
+        let msg;
+        try {
+          msg = JSON.parse(raw);
+        } catch {
+          return;
+        }
+        if (msg?.type === 'register_workspace') {
+          const owner = resolveOwner(msg.token || msg.inviteCode || '');
+          if (!owner) {
+            ws.sendJSON({ type: 'register_error', error: 'Invalid token or invite code.' });
+            return ws.close(1008, 'Invalid auth');
+          }
+          const name = String(msg.name || 'project').trim();
+          const compositeKey = `${owner}:${name}`;
+
+          const previous = remoteWorkspaces.get(compositeKey);
+          if (previous && previous.ws !== ws) {
+            try {
+              previous.ws.close(1000, 'replaced_by_reconnect');
+            } catch {}
+          }
+
+          registeredKey = compositeKey;
+          clearTimeout(registerTimer);
+          ws.socket.off('data', limitUnregistered);
+          remoteWorkspaces.set(compositeKey, { owner, name, ws, pendingRpc: new Map() });
+          ws.sendJSON({ type: 'registered', owner, name });
+          return;
+        }
+        if (msg?.type === 'rpc_response' && registeredKey) {
+          const entry = remoteWorkspaces.get(registeredKey);
+          const pending = entry?.pendingRpc.get(msg.id);
+          if (!pending) return;
+          entry.pendingRpc.delete(msg.id);
+          if (msg.error) pending.reject(new Error(msg.error));
+          else pending.resolve(msg.result);
+        }
+      });
+
+      ws.on('close', () => {
+        clearInterval(hb);
+        clearTimeout(registerTimer);
+        if (registeredKey) {
+          const current = remoteWorkspaces.get(registeredKey);
+          if (current && current.ws === ws) {
+            remoteWorkspaces.delete(registeredKey);
+          }
+        }
+      });
+    }
+  });
+
+  return new Promise((resolve, reject) => {
+    server.on('error', reject);
+    const onListen = () => {
+      resolve({
+        server,
+        port: server.address().port,
+        authMode,
+        close: () =>
+          new Promise((done) => {
+            store.close();
+            for (const w of remoteWorkspaces.values()) w.ws.close(1000, 'shutdown');
+            server.close(() => done());
+          })
+      });
+    };
+    if (host) server.listen(port, host, onListen);
+    else server.listen(port, onListen);
+  });
+}

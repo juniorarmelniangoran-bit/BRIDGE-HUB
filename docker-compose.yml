@@ -1,0 +1,65 @@
+# Settings come from the environment: BRIDGE_USERS or BRIDGE_INVITE_CODE (one is required), SIBIDI_DOMAIN,
+# and optionally SIBIDI_TRUST_PRIVATE_KEY. On Linux, ./data must belong to uid 1000 (the container's node user).
+name: sibidi
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  sibidi:
+    build: .
+    image: sibidi-mcp:latest
+    restart: unless-stopped
+    init: true
+    environment:
+      BRIDGE_USERS: ${BRIDGE_USERS:-}
+      BRIDGE_INVITE_CODE: ${BRIDGE_INVITE_CODE:-}
+      SIBIDI_TRUST_PRIVATE_KEY: ${SIBIDI_TRUST_PRIVATE_KEY:-}
+    volumes:
+      # state.json, trust-keypair.json and shared workspaces. Back this folder up.
+      - ./data:/app/data
+    ports:
+      # Loopback only, for local health checks. Public traffic goes through Caddy.
+      - "127.0.0.1:8787:8787"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    logging: *logging
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      sibidi:
+        condition: service_healthy
+    environment:
+      SIBIDI_DOMAIN: ${SIBIDI_DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+    logging: *logging
+
+volumes:
+  caddy_data:
+  caddy_config:

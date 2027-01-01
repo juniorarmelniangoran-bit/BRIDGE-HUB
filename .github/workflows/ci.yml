@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm test
+
+  # Starts the real production stack, which needs Docker, and calls it through Caddy.
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BRIDGE_USERS: ci:not-a-real-token-ci-only
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check the deploy scripts
+        run: shellcheck --severity=warning deploy/*.sh
+      - name: Start the stack
+        run: |
+          mkdir -p data
+          sudo chown 1000:1000 data
+          docker compose up -d --build --wait --wait-timeout 180
+      - name: Call Sibidi directly and through Caddy
+        run: |
+          curl -fsS http://127.0.0.1:8787/health
+          curl -kfsS --retry 10 --retry-delay 2 --retry-all-errors https://localhost/health
+          curl -kfsS https://localhost/v1/trust/ci
+      - name: Show the logs
+        if: failure()
+        run: docker compose logs

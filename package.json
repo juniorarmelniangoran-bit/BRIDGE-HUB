@@ -1,0 +1,18 @@
+{
+  "name": "sibidi-mcp",
+  "version": "2.2.0",
+  "description": "Sibidi by Coris Labs: the universal MCP mission-key gateway. Hand work between AI coding agents (Claude Code, Cursor, Gemini, Codex, Windsurf) with a single sb_... key.",
+  "type": "module",
+  "bin": {
+    "sibidi": "./src/cli.js",
+    "agentbridge": "./src/cli.js"
+  },
+  "scripts": {
+    "start": "node src/cli.js server",
+    "test": "node test/e2e.test.js && node test/trust.test.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT"
+}

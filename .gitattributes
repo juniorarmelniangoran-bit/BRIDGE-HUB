@@ -1,0 +1,2 @@
+# Keep LF on every system: a shell script with Windows line endings does not run on the server.
+* text=auto eol=lf

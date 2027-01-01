@@ -1,0 +1,22 @@
+# Render Blueprint: https://render.com/docs/blueprint-spec
+#
+# The free plan has no persistent disk: mission keys, receipts and shared files are lost on every deploy or
+# restart. Set SIBIDI_TRUST_PRIVATE_KEY so that receipts already issued can still be verified afterwards.
+services:
+  - type: web
+    name: sibidi-mcp
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    region: oregon
+    plan: free
+    healthCheckPath: /health
+    autoDeployTrigger: checksPass
+    envVars:
+      - key: PORT
+        value: "8787"
+      # Required, entered in the Render dashboard: name:token pairs separated by commas.
+      - key: BRIDGE_USERS
+        sync: false
+      # Ed25519 private key, entered in the Render dashboard. README.md shows how to generate one.
+      - key: SIBIDI_TRUST_PRIVATE_KEY
+        sync: false

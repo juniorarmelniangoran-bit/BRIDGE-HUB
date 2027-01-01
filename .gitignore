@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+
+# Runtime state: mission keys, receipts and the private trust key
+data/
+
+# Secrets
+.env
+.env.*
+
+# Internal working documents
+/ARCHITECTURE.md
+HANDOFF_KEY*.md
+
+*.log
+.DS_Store
